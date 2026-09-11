@@ -27,7 +27,10 @@ const normalizeBaseUrl = (value) => {
 const normalizeStatus = (value, hasApiBase) => {
     const status = String(value || "").trim().toLowerCase();
     if (["active", "planned", "maintenance"].includes(status)) return status;
-    return hasApiBase ? "active" : "planned";
+    if (!status) return hasApiBase ? "active" : "planned";
+
+    // Unknown values must never make a contour available by accident.
+    return "planned";
 };
 
 const normalizeOrganization = (organization, fallback = {}) => {
@@ -95,12 +98,44 @@ const parseOrganizations = () => {
         if (!Array.isArray(parsed) || parsed.length === 0) {
             throw new Error("ожидался непустой JSON-массив");
         }
-        return parsed.map((item, index) =>
-            normalizeOrganization(item, {
+
+        const normalized = parsed.map((item, index) => {
+            if (!item || typeof item !== "object" || Array.isArray(item)) {
+                throw new Error(`элемент ${index + 1} должен быть объектом`);
+            }
+
+            const organization = normalizeOrganization(item, {
                 code: `organization-${index + 1}`,
                 theme: "indigo",
-            })
-        );
+            });
+
+            if (!String(item.code || "").trim()) {
+                throw new Error(`у элемента ${index + 1} не указан code`);
+            }
+            if (organization.status === "active" && !organization.apiBase) {
+                throw new Error(
+                    `для активной организации «${organization.code}» не указан apiBase`
+                );
+            }
+
+            return organization;
+        });
+
+        const codes = normalized.map((item) => item.code);
+        if (new Set(codes).size !== codes.length) {
+            throw new Error("коды организаций должны быть уникальными");
+        }
+
+        const activeApiBases = normalized
+            .filter((item) => item.status === "active")
+            .map((item) => item.apiBase);
+        if (new Set(activeApiBases).size !== activeApiBases.length) {
+            throw new Error(
+                "активные организации не могут использовать один и тот же apiBase"
+            );
+        }
+
+        return normalized;
     } catch (error) {
         console.error(
             "Не удалось прочитать VITE_ORGANIZATIONS_JSON, используется стандартный реестр:",

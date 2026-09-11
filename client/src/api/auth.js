@@ -40,18 +40,18 @@ const verifyOrganizationContext = async (organizationCode) => {
         `${getApiRoot(organizationCode)}/system/organization`
     );
     const backendOrganization = response.data?.data;
-    if (
-        backendOrganization?.code &&
-        backendOrganization.code !== expectedOrganization.code
-    ) {
+    if (backendOrganization?.code !== expectedOrganization.code) {
+        const actualOrganization =
+            backendOrganization?.shortName ||
+            backendOrganization?.code ||
+            "не определена";
         throw new Error(
             `Ошибка конфигурации: выбран контур «${expectedOrganization.shortName}», ` +
-                `но backend принадлежит организации «${
-                    backendOrganization.shortName || backendOrganization.code
-                }». Вход остановлен для защиты документов.`
+                `но backend принадлежит организации «${actualOrganization}». ` +
+                "Вход остановлен для защиты документов."
         );
     }
-    return backendOrganization || null;
+    return backendOrganization;
 };
 
 const storeUser = (user, organizationCode = getActiveOrganizationCode()) => {
