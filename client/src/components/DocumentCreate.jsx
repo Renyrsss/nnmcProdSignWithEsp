@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect } from "react";
 import {
     getAllUsers,
     uploadFile,
@@ -26,6 +26,7 @@ import { useNavigate } from "react-router-dom";
 import { useToast } from "./Toast";
 import DocumentSignatureApp from "./DocumentSignatureApp";
 import EdsSignature from "./EdsSignature";
+import BatchEdsSignature from "./BatchEdsSignature";
 
 const createNotificationBatchId = () => {
     if (window.crypto?.randomUUID) return window.crypto.randomUUID();
@@ -49,12 +50,6 @@ export default function DocumentCreate() {
     const [signerSearchQuery, setSignerSearchQuery] = useState("");
     const [subdivisions, setSubdivisions] = useState([]);
     const [subdivisionId, setSubdivisionId] = useState("");
-
-    // Массовое подписание ЭЦП
-    const [currentSigningIndex, setCurrentSigningIndex] = useState(0);
-    const [, setIsSigningAll] = useState(false);
-    const [signedCount, setSignedCount] = useState(0);
-    const processedBatchIndexesRef = useRef(new Set());
 
     const currentUser = getCurrentUser();
     const navigate = useNavigate();
@@ -206,9 +201,6 @@ export default function DocumentCreate() {
         setFiles(pdfFiles);
         setTitles(pdfFiles.map((f) => f.name.replace(".pdf", "")));
         setSignedFiles([]);
-        setCurrentSigningIndex(0);
-        setSignedCount(0);
-        processedBatchIndexesRef.current.clear();
 
         toast.success(`Загружено файлов: ${pdfFiles.length}`);
     };
@@ -304,52 +296,13 @@ export default function DocumentCreate() {
         toast.success("Документ успешно подписан");
     };
 
-    // Callback для массового подписания ЭЦП
-    const handleBatchSignatureComplete = (
-        signedPdfBlob,
-        cmsBlob,
-        signatureData
-    ) => {
-        const sourceIndex = Number.isInteger(signatureData?.sourceIndex)
-            ? signatureData.sourceIndex
-            : currentSigningIndex;
-
-        // Защита от двойной обработки одного и того же документа
-        if (processedBatchIndexesRef.current.has(sourceIndex)) {
-            return;
-        }
-        processedBatchIndexesRef.current.add(sourceIndex);
-
-        setSignedFiles((prev) => {
-            const expectedIndex = prev.length;
-            if (sourceIndex !== expectedIndex) {
-                // Если индекс неожиданно "прыгает", игнорируем запись,
-                // чтобы не перетереть другой документ неправильным PDF.
-                return prev;
-            }
-
-            return [
-                ...prev,
-                {
-                    pdf: signedPdfBlob,
-                    cms: cmsBlob,
-                    signature: signatureData,
-                    title: titles[sourceIndex],
-                },
-            ];
-        });
-
-        setSignedCount((prev) => Math.max(prev, sourceIndex + 1));
-
-        if (sourceIndex < files.length - 1) {
-            // Переходим к следующему файлу строго по индексу источника подписи
-            setCurrentSigningIndex(sourceIndex + 1);
-        } else {
-            // Все файлы подписаны
-            setIsSigningAll(false);
-            setStep(4);
-            toast.success(`Все документы подписаны (${files.length})`);
-        }
+    // Callback для массового подписания ЭЦП: результаты в порядке files
+    const handleBatchSignatureComplete = (results) => {
+        setSignedFiles(
+            results.map((result, index) => ({ ...result, title: titles[index] }))
+        );
+        setStep(4);
+        toast.success(`Все документы подписаны (${results.length})`);
     };
 
     const handleSubmit = async () => {
@@ -419,7 +372,7 @@ export default function DocumentCreate() {
 
                     // Заливаем чистый исходник отдельно, чтобы originalFile
                     // указывал на PDF без QR/штампа автора. Порядок signedFiles
-                    // совпадает с files (см. защиту в handleBatchSignatureComplete),
+                    // совпадает с files (см. handleBatchSignatureComplete),
                     // поэтому files[i] — корректный исходник для signedFiles[i].
                     // Fallback на signedFile.pdf на случай рассинхрона массивов
                     // (например, ручная отладка) — лучше дублировать, чем потерять.
@@ -899,103 +852,34 @@ export default function DocumentCreate() {
                                     </h1>
                                     <p className='text-gray-600'>
                                         {isMultipleFiles
-                                            ? `Документ ${
-                                                  currentSigningIndex + 1
-                                              } из ${files.length}`
+                                            ? `Файлов: ${files.length}`
                                             : "Подпишите документ с помощью NCALayer"}
                                     </p>
                                 </div>
                             </div>
 
-                            {/* Прогресс для массового подписания */}
-                            {isMultipleFiles && (
-                                <div className='mb-6'>
-                                    <div className='flex items-center justify-between mb-2'>
-                                        <span className='text-sm font-medium text-gray-700'>
-                                            Прогресс подписания
-                                        </span>
-                                        <span className='text-sm text-gray-600'>
-                                            {signedCount} / {files.length}
-                                        </span>
-                                    </div>
-                                    <div className='w-full h-2 bg-gray-200 rounded-full overflow-hidden'>
-                                        <div
-                                            className='h-full bg-indigo-600 transition-all duration-300'
-                                            style={{
-                                                width: `${
-                                                    (signedCount /
-                                                        files.length) *
-                                                    100
-                                                }%`,
-                                            }}
-                                        />
-                                    </div>
-
-                                    {/* Список файлов с статусами */}
-                                    <div className='mt-4 max-h-40 overflow-y-auto space-y-2'>
-                                        {files.map((file, index) => (
-                                            <div
-                                                key={index}
-                                                className={`flex items-center gap-2 p-2 rounded-lg text-sm ${
-                                                    index < signedCount
-                                                        ? "bg-green-50 text-green-800"
-                                                        : index ===
-                                                          currentSigningIndex
-                                                        ? "bg-indigo-50 text-indigo-800 ring-2 ring-indigo-300"
-                                                        : "bg-gray-50 text-gray-600"
-                                                }`}>
-                                                {index < signedCount ? (
-                                                    <CheckCircle className='w-4 h-4 text-green-600' />
-                                                ) : index ===
-                                                  currentSigningIndex ? (
-                                                    <Loader2 className='w-4 h-4 text-indigo-600 animate-spin' />
-                                                ) : (
-                                                    <FileText className='w-4 h-4 text-gray-400' />
-                                                )}
-                                                <span className='truncate'>
-                                                    {titles[index]}
-                                                </span>
-                                            </div>
-                                        ))}
-                                    </div>
-                                </div>
+                            {isMultipleFiles ? (
+                                <BatchEdsSignature
+                                    files={files}
+                                    titles={titles}
+                                    onComplete={handleBatchSignatureComplete}
+                                />
+                            ) : (
+                                <EdsSignature
+                                    file={files[0]}
+                                    onSignatureComplete={
+                                        handleSingleSignatureComplete
+                                    }
+                                    isCreatingDocument={true}
+                                    signatureIndex={0}
+                                />
                             )}
-
-                            {/* Текущий документ */}
-                            <div className='bg-gray-50 rounded-xl p-4 mb-6'>
-                                <p className='text-sm text-gray-600'>
-                                    Текущий документ:
-                                </p>
-                                <p className='font-semibold text-gray-800'>
-                                    {titles[currentSigningIndex]}
-                                </p>
-                                <p className='text-xs text-gray-500'>
-                                    {files[currentSigningIndex].name}
-                                </p>
-                            </div>
-
-                            {/* Компонент ЭЦП подписи */}
-                            <EdsSignature
-                                file={files[currentSigningIndex]}
-                                onSignatureComplete={
-                                    handleBatchSignatureComplete
-                                }
-                                isCreatingDocument={true}
-                                signatureIndex={0}
-                                sourceIndex={currentSigningIndex}
-                                keepNcaSession={isMultipleFiles}
-                                autoStartSigning={isMultipleFiles}
-                                autoCompleteOnSign={isMultipleFiles}
-                            />
 
                             {/* Кнопка назад */}
                             <button
                                 onClick={() => {
                                     setStep(2);
                                     setSignedFiles([]);
-                                    setCurrentSigningIndex(0);
-                                    setSignedCount(0);
-                                    processedBatchIndexesRef.current.clear();
                                 }}
                                 className='w-full mt-4 py-2 px-6 rounded-lg font-semibold bg-gray-200 hover:bg-gray-300 text-gray-700'>
                                 ← Назад к выбору типа подписи
@@ -1228,9 +1112,6 @@ export default function DocumentCreate() {
                                 onClick={() => {
                                     setStep(3);
                                     setSignedFiles([]);
-                                    setCurrentSigningIndex(0);
-                                    setSignedCount(0);
-                                    processedBatchIndexesRef.current.clear();
                                 }}
                                 className='flex-1 py-3 px-6 rounded-lg font-semibold bg-gray-200 hover:bg-gray-300 text-gray-700'>
                                 Назад

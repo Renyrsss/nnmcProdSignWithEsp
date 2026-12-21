@@ -33,6 +33,7 @@ cd server && npm run start     # production mode
 cd client && npm run dev       # development (port 5173)
 cd client && npm run build     # production build
 cd client && npm run lint      # ESLint
+cd client && npm test          # unit tests (NCALayer batch signing, CMS parsing)
 ```
 
 ## Project Structure
@@ -54,10 +55,12 @@ client/src/
 │   ├── DocumentList.jsx          # Document listing with filters
 │   ├── DocumentCreate.jsx        # Multi-file document creation
 │   ├── BatchSignPage.jsx         # Batch signing interface
-│   ├── EdsSignature.jsx          # NCALayer EDS integration
+│   ├── EdsSignature.jsx          # NCALayer EDS integration (single document)
+│   ├── BatchEdsSignature.jsx     # One-password signing of several new files
 │   ├── Login.jsx                 # Authentication
 │   ├── MainLayout.jsx            # Layout wrapper
 │   └── ProtectedRoute.jsx        # Auth guard
+├── lib/               # NCALayer batch client, CMS parsing, PDF stamp
 ├── api/               # Axios API client functions (auth, documents, documentTypes, departments)
 ├── App.jsx            # Routing
 └── main.jsx           # Entry point

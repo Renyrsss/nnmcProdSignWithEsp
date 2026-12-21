@@ -2388,6 +2388,7 @@ const findDocumentForAccess = async (strapi: any, id: string | number) => {
                 populate: {
                     creator: { populate: ["department"] },
                     assigned_users: true,
+                    currentFile: { fields: ["id"] },
                 },
             });
         if (document) return document;
@@ -2405,6 +2406,7 @@ const findDocumentForAccess = async (strapi: any, id: string | number) => {
             populate: {
                 creator: { populate: ["department"] },
                 assigned_users: true,
+                currentFile: { fields: ["id"] },
             },
             limit: 1,
         } as any);
@@ -2885,6 +2887,21 @@ export default factories.createCoreController(
                 !(await hasUserRolePermission(strapi, fullUser, "signDocuments"))
             ) {
                 return ctx.forbidden("Ваша роль не может подписывать документы");
+            }
+
+            // Защита от потерянной подписи: пока пользователь подписывал
+            // (особенно пачку), другой подписант мог заменить currentFile.
+            // Без проверки его подпись и штамп были бы затёрты.
+            const expectedCurrentFileId =
+                ctx.request.body?.expectedCurrentFileId;
+            if (
+                expectedCurrentFileId &&
+                Number((document as any).currentFile?.id) !==
+                    Number(expectedCurrentFileId)
+            ) {
+                return ctx.conflict(
+                    "Документ изменился, пока вы его подписывали. Откройте его заново и подпишите актуальную версию."
+                );
             }
 
             const response = await super.update(ctx);

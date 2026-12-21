@@ -89,6 +89,17 @@ export default function DocumentList({ type = "my" }) {
         setCurrentPage(1);
     }, [filter, dateFrom, dateTo, departmentFilter, signerQuery, documentTypeFilter, titleQuery, subdivisionFilter]);
 
+    // Скрытые фильтром документы не должны оставаться выбранными: иначе
+    // пользователь подпишет то, чего не видит на экране.
+    useEffect(() => {
+        const visibleIds = new Set(filteredDocuments.map((doc) => doc.id));
+        setSelectedDocs((prev) =>
+            prev.every((id) => visibleIds.has(id))
+                ? prev
+                : prev.filter((id) => visibleIds.has(id))
+        );
+    }, [filteredDocuments]);
+
     // Сброс выбора при смене типа
     useEffect(() => {
         setSelectedDocs([]);
@@ -363,12 +374,9 @@ export default function DocumentList({ type = "my" }) {
 
     // Выбрать все
     const handleSelectAll = () => {
-        const signableDocs = getSignableDocuments();
-        if (selectedDocs.length === signableDocs.length) {
-            setSelectedDocs([]);
-        } else {
-            setSelectedDocs(signableDocs.map((doc) => doc.id));
-        }
+        setSelectedDocs(
+            allSignableSelected ? [] : signableDocs.map((doc) => doc.id)
+        );
     };
 
     // Массовое подписание
@@ -605,7 +613,12 @@ export default function DocumentList({ type = "my" }) {
         documentTypeFilter !== "all" ||
         titleQuery.trim().length > 0 ||
         subdivisionFilter !== "all";
-    const signableDocsCount = getSignableDocuments().length;
+    const signableDocs = getSignableDocuments();
+    const signableDocsCount = signableDocs.length;
+    const allSignableSelected =
+        signableDocsCount > 0 &&
+        selectedDocs.length === signableDocsCount &&
+        signableDocs.every((doc) => selectedDocs.includes(doc.id));
 
     return (
         <div className='max-w-7xl mx-auto p-4 md:p-8'>
@@ -626,8 +639,7 @@ export default function DocumentList({ type = "my" }) {
                                         <button
                                             onClick={handleSelectAll}
                                             className='flex items-center gap-2 px-3 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-sm font-medium transition-colors'>
-                                            {selectedDocs.length ===
-                                            signableDocsCount ? (
+                                            {allSignableSelected ? (
                                                 <CheckSquare className='w-4 h-4' />
                                             ) : (
                                                 <Square className='w-4 h-4' />

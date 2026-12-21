@@ -128,12 +128,19 @@ export const completeDocumentNotificationBatch = async (batchId) => {
 };
 
 // Обновить документ (Strapi v5 использует documentId в URL)
-export const updateDocument = async (documentId, data) => {
+// options.expectedCurrentFileId — id файла, который подписывал пользователь.
+// Если файл успели заменить (подписал кто-то ещё), сервер ответит 409.
+export const updateDocument = async (documentId, data, options = {}) => {
     const token = getToken();
     try {
         const response = await axios.put(
             `${getApiRoot()}/documents/${documentId}`,
-            { data },
+            {
+                data,
+                ...(options.expectedCurrentFileId
+                    ? { expectedCurrentFileId: options.expectedCurrentFileId }
+                    : {}),
+            },
             {
                 headers: {
                     Authorization: `Bearer ${token}`,

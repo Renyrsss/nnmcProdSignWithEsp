@@ -262,18 +262,26 @@ export default function DocumentView() {
             );
             const newStatus = allSigned ? "completed" : "in_progress";
 
-            await updateDocument(documentData.documentId, {
-                currentFile: uploadedFile.id,
-                signers: updatedSigners,
-                signatureHistory: updatedHistory,
-                status: newStatus,
-            });
+            await updateDocument(
+                documentData.documentId,
+                {
+                    currentFile: uploadedFile.id,
+                    signers: updatedSigners,
+                    signatureHistory: updatedHistory,
+                    status: newStatus,
+                },
+                { expectedCurrentFileId: documentData.currentFile?.id }
+            );
 
             toast.success("Документ успешно подписан!");
             navigate("/documents/pending");
         } catch (error) {
             console.error("Ошибка подписания:", error);
-            toast.error("Ошибка при подписании документа");
+            toast.error(
+                error?.status === 409
+                    ? error.message
+                    : "Ошибка при подписании документа"
+            );
         }
     };
 
