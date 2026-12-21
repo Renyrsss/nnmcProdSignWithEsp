@@ -314,27 +314,3 @@ export const updateOwnProfile = async (fullName, phone) => {
         throw error.response?.data?.error || error;
     }
 };
-
-export const updateUserProfile = async (fullName) => {
-    const token = getToken();
-    const user = getCurrentUser();
-
-    try {
-        const response = await axios.put(
-            `${getApiRoot()}/users/${user.id}`,
-            { fullName },
-            {
-                headers: {
-                    Authorization: `Bearer ${token}`,
-                },
-            }
-        );
-
-        const updatedUser = { ...user, fullName };
-        storeUser(updatedUser);
-
-        return response.data;
-    } catch (error) {
-        throw error.response?.data?.error || error;
-    }
-};

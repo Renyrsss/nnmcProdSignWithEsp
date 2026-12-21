@@ -4,6 +4,7 @@ import React, {
     createContext,
     useContext,
     useCallback,
+    useMemo,
 } from "react";
 import { CheckCircle, XCircle, AlertTriangle, Info, X } from "lucide-react";
 
@@ -152,12 +153,17 @@ export function ToastProvider({ children }) {
         setToasts((prev) => prev.filter((toast) => toast.id !== id));
     }, []);
 
-    const toast = {
-        success: (message, duration) => addToast("success", message, duration),
-        error: (message, duration) => addToast("error", message, duration),
-        warning: (message, duration) => addToast("warning", message, duration),
-        info: (message, duration) => addToast("info", message, duration),
-    };
+    // Ссылка должна быть постоянной: страницы держат toast в зависимостях
+    // загрузки, и новый объект на каждое уведомление зацикливал запросы.
+    const toast = useMemo(
+        () => ({
+            success: (message, duration) => addToast("success", message, duration),
+            error: (message, duration) => addToast("error", message, duration),
+            warning: (message, duration) => addToast("warning", message, duration),
+            info: (message, duration) => addToast("info", message, duration),
+        }),
+        [addToast]
+    );
 
     return (
         <ToastContext.Provider value={toast}>

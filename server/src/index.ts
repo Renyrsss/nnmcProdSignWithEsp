@@ -35,9 +35,7 @@ const MANAGED_APP_ROLES = [
 const AUTHENTICATED_APP_ACTIONS = [
     "plugin::users-permissions.auth.logout",
     "plugin::users-permissions.user.me",
-    "plugin::users-permissions.auth.changePassword",
     "plugin::upload.content-api.upload",
-    "plugin::users-permissions.user.update",
     "plugin::users-permissions.user.find",
     "plugin::users-permissions.user.findOne",
     "api::department.department.find",
@@ -53,6 +51,7 @@ const AUTHENTICATED_APP_ACTIONS = [
     "api::document.document.delete",
     "api::document.document.validateCreate",
     "api::document.document.findMine",
+    "api::document.document.countMyPending",
     "api::document.document.getFileUrl",
     "api::document.document.presignUrl",
     "api::document.document.reportSignatureError",
@@ -74,6 +73,13 @@ const AUTHENTICATED_APP_ACTIONS = [
     "api::document.document.changeOwnPassword",
     "api::document.document.logoutOwnSession",
     "api::document.document.completeDocumentNotificationBatch",
+];
+
+// Профиль и пароль меняются только через /profile и /admin/users, где
+// действуют правила приложения. Стандартные маршруты Strapi не нужны.
+const REVOKED_APP_ACTIONS = [
+    "plugin::users-permissions.user.update",
+    "plugin::users-permissions.auth.changePassword",
 ];
 
 const ADMIN_APP_ACTIONS = [
@@ -141,6 +147,16 @@ const ensurePermission = async (
     });
 
     return true;
+};
+
+/** Отзывает опасные права, выданные предыдущими версиями приложения. */
+const revokeUnsafePermissions = async (strapi: any) => {
+    const { count } = await strapi.db
+        .query("plugin::users-permissions.permission")
+        .deleteMany({ where: { action: { $in: REVOKED_APP_ACTIONS } } });
+    if (count > 0) {
+        strapi.log.warn(`[security] отозвано небезопасных прав: ${count}`);
+    }
 };
 
 const ensureManagedRole = async (strapi: any, definition: any) => {
@@ -215,6 +231,12 @@ export default {
      * Идемпотентен: пропускает записи, у которых uid уже выставлен.
      */
     async bootstrap({ strapi }: { strapi: any }) {
+        try {
+            await revokeUnsafePermissions(strapi);
+        } catch (e) {
+            strapi.log.error(`[security] не удалось отозвать права: ${e}`);
+        }
+
         try {
             await ensureAppAdminRole(strapi);
         } catch (e) {

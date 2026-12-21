@@ -38,8 +38,15 @@ export default function Login() {
     const organization = getOrganizationByCode(organizationCode);
     const organizationTheme = getOrganizationTheme(organization);
 
+    // Куда человек шёл до входа, например по ссылке из письма. Токен сохраняется
+    // раньше, чем отработает navigate ниже, поэтому адрес нужен в обоих местах.
+    const from = location.state?.from;
+    const destination = from
+        ? `${from.pathname}${from.search || ""}`
+        : "/documents";
+
     if (isAuthenticated(organizationCode)) {
-        return <Navigate to='/documents' replace />;
+        return <Navigate to={destination} replace />;
     }
 
     const handleOrganizationChange = (code) => {
@@ -58,7 +65,6 @@ export default function Login() {
 
         try {
             await login(identifier.trim(), password, organizationCode);
-            const destination = location.state?.from?.pathname || "/documents";
             navigate(destination, { replace: true });
         } catch (requestError) {
             setError(getErrorMessage(requestError));

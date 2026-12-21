@@ -1,15 +1,14 @@
 import React, { useState, useEffect } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import {
-    getMyDocuments,
-    getPendingDocuments,
+    getDocument,
+    isMyTurnToSign,
     updateDocument,
     uploadFile,
     getDocumentFileUrl,
     presignDocumentFile,
 } from "../api/documents";
 import { getCurrentUser, isAdminUser } from "../api/auth";
-import { getAdminDocument } from "../api/admin";
 import { getBackendBaseUrl } from "../config/organizations";
 import {
     FileText,
@@ -38,6 +37,7 @@ export default function DocumentView() {
     const navigate = useNavigate();
     const [documentData, setDocumentData] = useState(null);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState("");
     const [canSign, setCanSign] = useState(false);
     const [mySignerInfo, setMySignerInfo] = useState(null);
     const [showSignature, setShowSignature] = useState(false);
@@ -139,64 +139,26 @@ export default function DocumentView() {
 
     const loadDocument = async () => {
         setLoading(true);
+        setLoadError("");
         try {
-            // Ищем документ и в своих, и в назначенных на подпись
-            const [myDocs, pendingDocs] = await Promise.all([
-                getMyDocuments(),
-                getPendingDocuments(),
-            ]);
-
-            // Объединяем и убираем дубликаты
-            const allDocs = [...myDocs];
-            pendingDocs.forEach((pd) => {
-                if (!allDocs.find((d) => d.id === pd.id)) {
-                    allDocs.push(pd);
-                }
-            });
-
-            let doc = allDocs.find((d) => d.id === parseInt(id));
-
-            if (!doc && isAdminUser(currentUser)) {
-                doc = await getAdminDocument(id);
-            }
-
-            if (!doc) {
-                toast.error("Документ не найден");
-                navigate(isAdminUser(currentUser) ? "/admin/documents" : "/documents");
-                return;
-            }
-
+            const doc = await getDocument(id);
             setDocumentData(doc);
+            setCanSign(isMyTurnToSign(doc, currentUser.id));
 
             const signers = doc.signers || [];
             const mySigner = signers.find((s) => s.userId === currentUser.id);
 
             if (mySigner) {
                 setMySignerInfo(mySigner);
-
-                // Подписывать можно только если документ реально в работе.
-                // Если автор отозвал (cancelled), документ завершён (completed)
-                // или в ревизии (revision) — кнопка не должна быть доступна.
-                const docIsActive =
-                    doc.status === "pending" || doc.status === "in_progress";
-
-                if (docIsActive && mySigner.status === "pending") {
-                    if (doc.signatureSequential) {
-                        const myIndex = signers.findIndex(
-                            (s) => s.userId === currentUser.id,
-                        );
-                        const allPreviousSigned = signers
-                            .slice(0, myIndex)
-                            .every((s) => s.status === "signed");
-
-                        setCanSign(allPreviousSigned);
-                    } else {
-                        setCanSign(true);
-                    }
-                }
             }
         } catch (error) {
             console.error("Ошибка загрузки документа:", error);
+            if ([403, 404].includes(error.status)) {
+                toast.error(error.message);
+                navigate(isAdminUser(currentUser) ? "/admin/documents" : "/documents");
+                return;
+            }
+            setLoadError("Не удалось загрузить документ. Проверьте связь с сервером.");
         } finally {
             setLoading(false);
         }
@@ -262,18 +224,22 @@ export default function DocumentView() {
             );
             const newStatus = allSigned ? "completed" : "in_progress";
 
-            await updateDocument(documentData.documentId, {
-                currentFile: uploadedFile.id,
-                signers: updatedSigners,
-                signatureHistory: updatedHistory,
-                status: newStatus,
-            });
+            await updateDocument(
+                documentData.documentId,
+                {
+                    currentFile: uploadedFile.id,
+                    signers: updatedSigners,
+                    signatureHistory: updatedHistory,
+                    status: newStatus,
+                },
+                { expectedCurrentFileId: documentData.currentFile?.id }
+            );
 
             toast.success("Документ успешно подписан!");
             navigate("/documents/pending");
         } catch (error) {
             console.error("Ошибка подписания:", error);
-            toast.error("Ошибка при подписании документа");
+            toast.error(error?.message || "Ошибка при подписании документа");
         }
     };
 
@@ -425,7 +391,7 @@ export default function DocumentView() {
             loadDocument();
         } catch (error) {
             console.error("Ошибка отклонения:", error);
-            toast.error("Ошибка при отклонении документа");
+            toast.error(error?.message || "Ошибка при отклонении документа");
         } finally {
             setActionLoading(false);
         }
@@ -462,7 +428,7 @@ export default function DocumentView() {
             loadDocument();
         } catch (error) {
             console.error("Ошибка отзыва:", error);
-            toast.error("Ошибка при отзыве документа");
+            toast.error(error?.message || "Ошибка при отзыве документа");
         } finally {
             setActionLoading(false);
         }
@@ -608,7 +574,7 @@ export default function DocumentView() {
             loadDocument();
         } catch (error) {
             console.error("Ошибка отправки:", error);
-            toast.error("Ошибка при повторной отправке");
+            toast.error(error?.message || "Ошибка при повторной отправке");
         }
     };
 
@@ -618,6 +584,22 @@ export default function DocumentView() {
                 <div className='text-center'>
                     <div className='animate-spin rounded-full h-12 w-12 border-b-2 border-indigo-600 mx-auto'></div>
                     <p className='mt-4 text-gray-600'>Загрузка документа...</p>
+                </div>
+            </div>
+        );
+    }
+
+    if (loadError) {
+        return (
+            <div className='min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex items-center justify-center'>
+                <div className='text-center'>
+                    <AlertCircle className='w-16 h-16 text-red-500 mx-auto mb-4' />
+                    <p className='text-xl text-gray-800'>{loadError}</p>
+                    <button
+                        onClick={loadDocument}
+                        className='mt-4 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg'>
+                        Повторить
+                    </button>
                 </div>
             </div>
         );

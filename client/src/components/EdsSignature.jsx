@@ -1,43 +1,14 @@
 import React, { useState, useCallback, useRef } from "react";
-import { PDFDocument, rgb } from "pdf-lib";
-import fontkit from "@pdf-lib/fontkit";
-import QRCode from "qrcode";
 import { Shield, CheckCircle, Download, Loader2 } from "lucide-react";
 import { getCurrentUser } from "../api/auth";
-
-const NCA_LAYER_URL = "wss://127.0.0.1:13579/";
-
-// URL шрифта с поддержкой кириллицы (Google Fonts Roboto)
-const FONT_URL =
-    "https://fonts.gstatic.com/s/roboto/v30/KFOmCnqEu92Fr1Me5Q.ttf";
-const FONT_BOLD_URL =
-    "https://fonts.gstatic.com/s/roboto/v30/KFOlCnqEu92Fr1MmWUlvAw.ttf";
+import { cmsToBlob, parseCertFromSignature } from "../lib/cms";
+import { NCA_LAYER_URL, bytesToBase64 } from "../lib/ncalayer";
+import { createStampedPdf, loadStampFonts } from "../lib/signatureStamp";
 
 // Получаем ФИО из localStorage
 const getUserFullName = () => {
     const user = getCurrentUser();
     return user?.fullName || user?.username || "";
-};
-
-// Форматируем ФИО в короткий формат: Фамилия И.О.
-const formatShortName = (fullName) => {
-    if (!fullName) return "";
-
-    const parts = fullName.trim().split(/\s+/);
-
-    if (parts.length === 1) {
-        return parts[0];
-    }
-
-    if (parts.length === 2) {
-        return `${parts[0]} ${parts[1].charAt(0)}.`;
-    }
-
-    if (parts.length >= 3) {
-        return `${parts[0]} ${parts[1].charAt(0)}.${parts[2].charAt(0)}.`;
-    }
-
-    return fullName;
 };
 
 export default function EdsSignature({
@@ -48,11 +19,7 @@ export default function EdsSignature({
     isCreatingDocument = false,
     isSigningDocument = false,
     signatureIndex = 0,
-    sourceIndex = null,
     userFullName = null,
-    keepNcaSession = false,
-    autoStartSigning = false,
-    autoCompleteOnSign = false,
 }) {
     const [status, setStatus] = useState("idle");
     const [message, setMessage] = useState("");
@@ -61,19 +28,14 @@ export default function EdsSignature({
     const [certInfo, setCertInfo] = useState(null);
     const [cmsBlob, setCmsBlob] = useState(null);
     const [pdfData, setPdfData] = useState(null);
-    const [signedMeta, setSignedMeta] = useState(null);
-    const [fontsLoaded, setFontsLoaded] = useState(false);
-    const [fontBytes, setFontBytes] = useState(null);
-    const [fontBoldBytes, setFontBoldBytes] = useState(null);
+    const [fonts, setFonts] = useState(null);
+    const fontsLoaded = Boolean(fonts);
     const wsRef = useRef(null);
-    const autoStartedRef = useRef(false);
-    const autoCompletedRef = useRef(false);
 
     const displayFullName = userFullName || getUserFullName();
 
-    const resetSigningState = useCallback((closeConnection = true) => {
+    const resetSigningState = useCallback(() => {
         if (
-            closeConnection &&
             wsRef.current &&
             wsRef.current.readyState === WebSocket.OPEN
         ) {
@@ -87,67 +49,20 @@ export default function EdsSignature({
         setCertInfo(null);
         setCmsBlob(null);
         setPdfData(null);
-        setSignedMeta(null);
-        autoStartedRef.current = false;
-        autoCompletedRef.current = false;
     }, []);
 
     // Загружаем шрифты при монтировании
     React.useEffect(() => {
-        loadFonts();
+        loadStampFonts()
+            .then(setFonts)
+            .catch((error) => {
+                console.error("Ошибка загрузки шрифтов:", error);
+                setStatus("error");
+                setMessage(
+                    "Не удалось загрузить шрифты для штампа. Обновите страницу."
+                );
+            });
     }, []);
-
-    const loadFonts = async () => {
-        try {
-            const [regularResponse, boldResponse] = await Promise.all([
-                fetch(FONT_URL),
-                fetch(FONT_BOLD_URL),
-            ]);
-
-            const [regularBytes, boldBytes] = await Promise.all([
-                regularResponse.arrayBuffer(),
-                boldResponse.arrayBuffer(),
-            ]);
-
-            setFontBytes(regularBytes);
-            setFontBoldBytes(boldBytes);
-            setFontsLoaded(true);
-        } catch (error) {
-            console.error("Ошибка загрузки шрифтов:", error);
-            try {
-                const altFontUrl =
-                    "https://cdn.jsdelivr.net/fontsource/fonts/roboto@latest/cyrillic-400-normal.ttf";
-                const altBoldUrl =
-                    "https://cdn.jsdelivr.net/fontsource/fonts/roboto@latest/cyrillic-700-normal.ttf";
-
-                const [regularResponse, boldResponse] = await Promise.all([
-                    fetch(altFontUrl),
-                    fetch(altBoldUrl),
-                ]);
-
-                const [regularBytes, boldBytes] = await Promise.all([
-                    regularResponse.arrayBuffer(),
-                    boldResponse.arrayBuffer(),
-                ]);
-
-                setFontBytes(regularBytes);
-                setFontBoldBytes(boldBytes);
-                setFontsLoaded(true);
-            } catch (e) {
-                console.error("Ошибка загрузки альтернативных шрифтов:", e);
-            }
-        }
-    };
-
-    React.useEffect(() => {
-        resetSigningState(!keepNcaSession);
-
-        if (file) {
-            loadFile(file);
-        } else if (fileUrl) {
-            loadFileFromUrl(fileUrl);
-        }
-    }, [file, fileUrl, keepNcaSession, resetSigningState]);
 
     React.useEffect(() => {
         return () => {
@@ -163,7 +78,7 @@ export default function EdsSignature({
             const arrayBuffer = await uploadedFile.arrayBuffer();
             setPdfData({
                 arrayBuffer,
-                base64: arrayBufferToBase64(arrayBuffer),
+                base64: bytesToBase64(new Uint8Array(arrayBuffer)),
                 name: uploadedFile.name,
             });
         } catch (error) {
@@ -179,7 +94,7 @@ export default function EdsSignature({
             const arrayBuffer = await blob.arrayBuffer();
             setPdfData({
                 arrayBuffer,
-                base64: arrayBufferToBase64(arrayBuffer),
+                base64: bytesToBase64(new Uint8Array(arrayBuffer)),
                 name: "document.pdf",
             });
         } catch (error) {
@@ -188,246 +103,15 @@ export default function EdsSignature({
         }
     };
 
-    const arrayBufferToBase64 = (buffer) => {
-        let binary = "";
-        const bytes = new Uint8Array(buffer);
-        for (let i = 0; i < bytes.byteLength; i++) {
-            binary += String.fromCharCode(bytes[i]);
+    React.useEffect(() => {
+        resetSigningState();
+
+        if (file) {
+            loadFile(file);
+        } else if (fileUrl) {
+            loadFileFromUrl(fileUrl);
         }
-        return btoa(binary);
-    };
-
-    const parseCertFromSignature = (signature) => {
-        try {
-            const binaryString = atob(signature);
-
-            // Декодирование UTF-8 из Latin-1 строки (результат atob)
-            const decodeUtf8 = (raw) => {
-                try {
-                    return decodeURIComponent(
-                        raw
-                            .split("")
-                            .map((c) => "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2))
-                            .join("")
-                    );
-                } catch {
-                    return raw;
-                }
-            };
-
-            // Парсинг полей сертификата по ASN.1 OID-байтам.
-            // DER формат: OID = 06 03 55 04 XX, затем строка: тег + длина + значение.
-            // Возвращает ВСЕ найденные значения (в CMS несколько сертификатов).
-            const extractAllDerValues = (oidLastByte) => {
-                const oidTag = String.fromCharCode(0x06, 0x03, 0x55, 0x04, oidLastByte);
-                const results = [];
-                let idx = binaryString.indexOf(oidTag);
-                while (idx !== -1) {
-                    const afterOid = idx + oidTag.length;
-                    if (afterOid + 2 <= binaryString.length) {
-                        const tag = binaryString.charCodeAt(afterOid);
-                        const len = binaryString.charCodeAt(afterOid + 1);
-                        if ((tag === 0x0c || tag === 0x13 || tag === 0x16) && len > 0 && len < 200) {
-                            const raw = binaryString.substring(afterOid + 2, afterOid + 2 + len);
-                            const decoded = tag === 0x0c ? decodeUtf8(raw) : raw;
-                            if (decoded && !results.includes(decoded)) {
-                                results.push(decoded);
-                            }
-                        }
-                    }
-                    idx = binaryString.indexOf(oidTag, idx + 1);
-                }
-                return results;
-            };
-
-            // OID последние байты: CN=0x03, SURNAME=0x04, SERIALNUMBER=0x05, GIVENNAME=0x2A
-            const allCn = extractAllDerValues(0x03);
-            const allSurname = extractAllDerValues(0x04);
-            const allSerial = extractAllDerValues(0x05);
-            const allGivenName = extractAllDerValues(0x2a);
-
-            // Фамилия — первое значение SURNAME
-            const surname = allSurname[0] || "";
-            const givenName = allGivenName[0] || "";
-
-            // ИИН — из SERIALNUMBER
-            let iin = "";
-            for (const sn of allSerial) {
-                const m = sn.match(/IIN(\d{12})/i);
-                if (m) { iin = m[1]; break; }
-            }
-            if (!iin) {
-                const iinMatch = binaryString.match(/IIN(\d{12})/i);
-                if (iinMatch) iin = iinMatch[1];
-            }
-
-            // CN подписанта содержит "ФАМИЛИЯ ИМЯ", ищем по совпадению с фамилией
-            let personCn = "";
-            if (surname) {
-                personCn = allCn.find((cn) => cn.toUpperCase().includes(surname.toUpperCase())) || "";
-            }
-
-            // Собираем полное ФИО: CN (Фамилия Имя) + GIVENNAME (Отчество)
-            let name = "";
-            if (personCn) {
-                name = personCn;
-                // Добавляем отчество если оно не входит в CN
-                if (givenName && !personCn.toUpperCase().includes(givenName.toUpperCase())) {
-                    name = name + " " + givenName;
-                }
-            } else if (surname || givenName) {
-                name = [surname, givenName].filter(Boolean).join(" ");
-            }
-
-            return { name, iin };
-        } catch (e) {
-            console.error("Ошибка парсинга сертификата:", e);
-            return { name: "", iin: "" };
-        }
-    };
-
-    const createSignedPdfWithQR = async (
-        originalBytes,
-        signature,
-        certData,
-        sigIndex,
-        userDisplayName
-    ) => {
-        try {
-            const pdfDoc = await PDFDocument.load(originalBytes);
-            pdfDoc.registerFontkit(fontkit);
-
-            let font, fontBold;
-
-            if (fontBytes && fontBoldBytes) {
-                font = await pdfDoc.embedFont(fontBytes);
-                fontBold = await pdfDoc.embedFont(fontBoldBytes);
-            } else {
-                throw new Error("Шрифты не загружены");
-            }
-
-            const pages = pdfDoc.getPages();
-            const lastPage = pages[pages.length - 1];
-            const { width } = lastPage.getSize();
-
-            // QR данные
-            const qrData = JSON.stringify({
-                name: certData.name,
-                fullName: userDisplayName,
-                iin: certData.iin,
-                date: certData.timestamp,
-                hash: signature.substring(0, 32),
-            });
-
-            const qrCodeDataUrl = await QRCode.toDataURL(qrData, {
-                width: 60,
-                margin: 1,
-            });
-
-            const qrImageBytes = await fetch(qrCodeDataUrl).then((res) =>
-                res.arrayBuffer()
-            );
-            const qrImage = await pdfDoc.embedPng(qrImageBytes);
-
-            // Размеры штампа
-            const qrSize = 45;
-            const stampWidth = 95;
-            const stampHeight = 95;
-            const stampGap = 10;
-            const marginBottom = 12;
-            const marginRight = 12;
-
-            // Вычисляем позицию штампа
-            const maxStampsPerRow = Math.floor(
-                (width - 2 * marginRight) / (stampWidth + stampGap)
-            );
-            const row = Math.floor(sigIndex / maxStampsPerRow);
-            const col = sigIndex % maxStampsPerRow;
-
-            const finalX =
-                width -
-                marginRight -
-                stampWidth -
-                col * (stampWidth + stampGap);
-            const finalY = marginBottom + row * (stampHeight + stampGap);
-
-            // Рамка штампа
-            lastPage.drawRectangle({
-                x: finalX,
-                y: finalY,
-                width: stampWidth,
-                height: stampHeight,
-                borderColor: rgb(0.2, 0.5, 0.8),
-                borderWidth: 1,
-                color: rgb(0.97, 0.98, 1),
-                opacity: 0.95,
-            });
-
-            // QR-код (сверху)
-            lastPage.drawImage(qrImage, {
-                x: finalX + (stampWidth - qrSize) / 2,
-                y: finalY + stampHeight - qrSize - 5,
-                width: qrSize,
-                height: qrSize,
-            });
-
-            const centerX = finalX + stampWidth / 2;
-
-            // ФИО из сертификата ЭЦП (или fallback на имя из базы)
-            const shortName = formatShortName(certData.name || userDisplayName);
-            const nameWidth = fontBold.widthOfTextAtSize(shortName, 6);
-            lastPage.drawText(shortName, {
-                x: centerX - nameWidth / 2,
-                y: finalY + 32,
-                size: 6,
-                font: fontBold,
-                color: rgb(0.1, 0.1, 0.1),
-            });
-
-            // ИИН
-            if (certData.iin) {
-                const iinText = `ИИН: ${certData.iin}`;
-                const iinWidth = font.widthOfTextAtSize(iinText, 5);
-                lastPage.drawText(iinText, {
-                    x: centerX - iinWidth / 2,
-                    y: finalY + 22,
-                    size: 5,
-                    font: font,
-                    color: rgb(0.3, 0.3, 0.3),
-                });
-            }
-
-            // Дата
-            const now = new Date();
-            const dateStr = `${String(now.getDate()).padStart(2, "0")}.${String(
-                now.getMonth() + 1
-            ).padStart(2, "0")}.${now.getFullYear()}`;
-            const dateWidth = font.widthOfTextAtSize(dateStr, 5);
-            lastPage.drawText(dateStr, {
-                x: centerX - dateWidth / 2,
-                y: finalY + 13,
-                size: 5,
-                font: font,
-                color: rgb(0.3, 0.3, 0.3),
-            });
-
-            // ЭЦП подтверждена
-            const edsText = "ЭЦП подтверждена";
-            const edsWidth = font.widthOfTextAtSize(edsText, 4);
-            lastPage.drawText(edsText, {
-                x: centerX - edsWidth / 2,
-                y: finalY + 4,
-                size: 4,
-                font: font,
-                color: rgb(0, 0.5, 0),
-            });
-
-            return await pdfDoc.save();
-        } catch (e) {
-            console.error("Ошибка создания PDF:", e);
-            throw e;
-        }
-    };
+    }, [file, fileUrl, resetSigningState]);
 
     const signDocument = useCallback(async () => {
         if (!pdfData) {
@@ -444,9 +128,6 @@ export default function EdsSignature({
         setMessage("Подключение к NCALayer...");
 
         try {
-            const requestSourceIndex = sourceIndex;
-            const requestFileName = pdfData?.name || null;
-
             const sendSignRequest = (ws) => {
                 setMessage("Выберите сертификат в окне NCALayer...");
                 const request = {
@@ -457,11 +138,7 @@ export default function EdsSignature({
                 ws.send(JSON.stringify(request));
             };
 
-            const bindHandlers = (
-                ws,
-                signedSourceIndex,
-                signedSourceFileName
-            ) => {
+            const bindHandlers = (ws) => {
                 ws.onmessage = async (event) => {
                     try {
                         const response = JSON.parse(event.data);
@@ -488,39 +165,21 @@ export default function EdsSignature({
                             };
 
                             setCertInfo(certData);
-                            setSignedMeta({
-                                sourceIndex: signedSourceIndex,
-                                sourceFileName: signedSourceFileName,
-                            });
-
-                            // Создаём CMS blob
-                            let cleanBase64 = signature.replace(
-                                /[\r\n\s]/g,
-                                ""
-                            );
-                            while (cleanBase64.length % 4 !== 0)
-                                cleanBase64 += "=";
-                            const binaryString = atob(cleanBase64);
-                            const bytes = new Uint8Array(
-                                binaryString.length
-                            );
-                            for (let i = 0; i < binaryString.length; i++) {
-                                bytes[i] = binaryString.charCodeAt(i);
-                            }
-                            const cmsFile = new Blob([bytes], {
-                                type: "application/pkcs7-signature",
-                            });
-                            setCmsBlob(cmsFile);
+                            setCmsBlob(cmsToBlob(signature));
 
                             try {
                                 setMessage("Создание PDF с QR-кодом...");
-                                const pdfWithQR = await createSignedPdfWithQR(
-                                    pdfData.arrayBuffer,
+                                const pdfWithQR = await createStampedPdf({
+                                    originalBytes: pdfData.arrayBuffer,
                                     signature,
-                                    certData,
+                                    certData: {
+                                        ...certData,
+                                        name: parsed.name,
+                                    },
                                     signatureIndex,
-                                    displayFullName
-                                );
+                                    userDisplayName: displayFullName,
+                                    fonts,
+                                });
                                 setSignedPdfBytes(pdfWithQR);
                                 setStatus("signed");
                                 setMessage("Документ успешно подписан!");
@@ -542,7 +201,7 @@ export default function EdsSignature({
                                 code: response.code,
                                 source: "ncalayer",
                             });
-                            if (!keepNcaSession && wsRef.current) {
+                            if (wsRef.current) {
                                 wsRef.current.close();
                                 wsRef.current = null;
                             }
@@ -562,9 +221,7 @@ export default function EdsSignature({
                         code: "websocket_error",
                         source: "ncalayer",
                     });
-                    if (!keepNcaSession) {
-                        wsRef.current = null;
-                    }
+                    wsRef.current = null;
                 };
 
                 ws.onclose = () => {
@@ -574,14 +231,14 @@ export default function EdsSignature({
 
             const existingWs = wsRef.current;
             if (existingWs && existingWs.readyState === WebSocket.OPEN) {
-                bindHandlers(existingWs, requestSourceIndex, requestFileName);
+                bindHandlers(existingWs);
                 sendSignRequest(existingWs);
                 return;
             }
 
             const ws = new WebSocket(NCA_LAYER_URL);
             wsRef.current = ws;
-            bindHandlers(ws, requestSourceIndex, requestFileName);
+            bindHandlers(ws);
 
             ws.onopen = () => {
                 sendSignRequest(ws);
@@ -600,15 +257,12 @@ export default function EdsSignature({
         signatureIndex,
         displayFullName,
         fontsLoaded,
-        fontBytes,
-        fontBoldBytes,
-        keepNcaSession,
-        sourceIndex,
+        fonts,
         onSignatureError,
     ]);
 
     const handleComplete = useCallback(async () => {
-        if (!signedPdfBytes || !cmsBlob || !signedMeta) return;
+        if (!signedPdfBytes || !cmsBlob) return;
 
         const signedPdfBlob = new Blob([signedPdfBytes], {
             type: "application/pdf",
@@ -622,44 +276,14 @@ export default function EdsSignature({
                 iin: certInfo?.iin || "",
                 date: certInfo?.date || new Date().toLocaleString("ru-RU"),
                 timestamp: certInfo?.timestamp || new Date().toISOString(),
-                sourceIndex: signedMeta.sourceIndex,
-                sourceFileName: signedMeta.sourceFileName,
             });
         }
     }, [
         signedPdfBytes,
         cmsBlob,
-        signedMeta,
         onSignatureComplete,
         certInfo,
         displayFullName,
-    ]);
-
-    React.useEffect(() => {
-        if (!autoStartSigning) return;
-        if (!pdfData || !fontsLoaded) return;
-        if (status !== "idle") return;
-        if (autoStartedRef.current) return;
-
-        autoStartedRef.current = true;
-        signDocument();
-    }, [autoStartSigning, pdfData, fontsLoaded, status, signDocument]);
-
-    React.useEffect(() => {
-        if (!autoCompleteOnSign) return;
-        if (status !== "signed") return;
-        if (!signedPdfBytes || !cmsBlob || !signedMeta) return;
-        if (autoCompletedRef.current) return;
-
-        autoCompletedRef.current = true;
-        handleComplete();
-    }, [
-        autoCompleteOnSign,
-        status,
-        signedPdfBytes,
-        cmsBlob,
-        signedMeta,
-        handleComplete,
     ]);
 
     const downloadPdf = () => {

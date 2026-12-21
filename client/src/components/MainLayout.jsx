@@ -8,7 +8,7 @@ import {
     refreshCurrentUser,
     recordSecurityHeartbeat,
 } from "../api/auth";
-import { getActionablePendingDocuments } from "../api/documents";
+import { getPendingCount } from "../api/documents";
 import {
     LogOut,
     FileText,
@@ -43,8 +43,7 @@ export default function MainLayout() {
 
     const loadPendingCount = async () => {
         try {
-            const pending = await getActionablePendingDocuments();
-            setPendingCount(pending.length);
+            setPendingCount(await getPendingCount());
         } catch (error) {
             console.error("Ошибка загрузки счётчика:", error);
         }
