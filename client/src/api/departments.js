@@ -1,11 +1,4 @@
-import axios from "axios";
-import { getToken } from "./auth";
-import { getApiRoot } from "../config/organizations";
+import { fetchAllPages } from "./pagination";
 
-export const getDepartments = async () => {
-    const token = getToken();
-    const response = await axios.get(`${getApiRoot()}/departments?sort=name`, {
-        headers: { Authorization: `Bearer ${token}` },
-    });
-    return response.data.data;
-};
+export const getDepartments = () =>
+    fetchAllPages("/departments", { sort: "name" });

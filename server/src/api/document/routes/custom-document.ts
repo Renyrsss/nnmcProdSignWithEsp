@@ -301,6 +301,12 @@ export default {
         },
         {
             method: "GET",
+            path: "/documents/pending-count",
+            handler: "api::document.document.countMyPending",
+            config: { policies: [], middlewares: [] },
+        },
+        {
+            method: "GET",
             path: "/documents/mine",
             handler: "api::document.document.findMine",
             config: { policies: [], middlewares: [] },

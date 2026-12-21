@@ -27,6 +27,7 @@ import { useToast } from "./Toast";
 import DocumentSignatureApp from "./DocumentSignatureApp";
 import EdsSignature from "./EdsSignature";
 import BatchEdsSignature from "./BatchEdsSignature";
+import { isPdfFileName, withoutPdfExtension } from "../lib/pdfFile";
 
 const createNotificationBatchId = () => {
     if (window.crypto?.randomUUID) return window.crypto.randomUUID();
@@ -75,7 +76,7 @@ export default function DocumentCreate() {
             const allUsers = await getAllUsers();
             const myId = Number(currentUser.id);
             const normalized = allUsers
-                .filter((u) => Number(u.id) !== myId)
+                .filter((u) => Number(u.id) !== myId && !u.blocked)
                 .map((u) => {
                     const dept = u?.department;
                     const deptId =
@@ -185,7 +186,9 @@ export default function DocumentCreate() {
         const uploadedFiles = Array.from(e.target.files);
         if (uploadedFiles.length === 0) return;
 
-        const pdfFiles = uploadedFiles.filter((f) => f.name.endsWith(".pdf"));
+        const pdfFiles = uploadedFiles.filter((f) =>
+            isPdfFileName(f.name)
+        );
 
         if (pdfFiles.length !== uploadedFiles.length) {
             toast.warning(
@@ -199,7 +202,7 @@ export default function DocumentCreate() {
         }
 
         setFiles(pdfFiles);
-        setTitles(pdfFiles.map((f) => f.name.replace(".pdf", "")));
+        setTitles(pdfFiles.map((f) => withoutPdfExtension(f.name)));
         setSignedFiles([]);
 
         toast.success(`Загружено файлов: ${pdfFiles.length}`);
@@ -646,7 +649,7 @@ export default function DocumentCreate() {
                                                     const newFiles = Array.from(
                                                         e.target.files
                                                     ).filter((f) =>
-                                                        f.name.endsWith(".pdf")
+                                                        isPdfFileName(f.name)
                                                     );
                                                     if (newFiles.length > 0) {
                                                         setFiles([
@@ -657,9 +660,8 @@ export default function DocumentCreate() {
                                                             ...titles,
                                                             ...newFiles.map(
                                                                 (f) =>
-                                                                    f.name.replace(
-                                                                        ".pdf",
-                                                                        ""
+                                                                    withoutPdfExtension(
+                                                                        f.name
                                                                     )
                                                             ),
                                                         ]);

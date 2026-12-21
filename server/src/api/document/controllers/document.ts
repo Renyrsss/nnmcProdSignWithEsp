@@ -2,6 +2,22 @@ import { factories } from "@strapi/strapi";
 import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { createHash, randomBytes as cryptoRandomBytes } from "crypto";
+import { readFile } from "fs/promises";
+import path from "path";
+import { cmsMatchesDocument, extractIin } from "../../../utils/cms";
+import {
+    WorkflowError,
+    buildDocumentForCreate,
+    resolveDocumentUpdate,
+} from "../../../utils/document-workflow";
+import {
+    getDeleteRestriction,
+    getDocumentFileKeys,
+    isSameWorkflowState,
+    isSignerTurn,
+} from "../../../utils/document-rules";
+import { getRequestIp } from "../../../utils/request-ip";
+import { isActiveUserSession } from "../../../utils/session";
 
 const APP_ADMIN_ROLE_TYPE = "app_admin";
 const APP_ADMIN_ROLE_NAMES = ["admin", "administrator", "администратор"];
@@ -156,33 +172,6 @@ const sendPasswordResetEmail = async (
     const emailService = strapi.plugin("email")?.service("email");
     if (!emailService) throw new Error("Email service is not configured");
     await emailService.send({ to: user.email, subject, text, html });
-};
-
-const getBearerToken = (ctx: any) => {
-    const header = String(ctx.request.headers.authorization || "");
-    const match = header.match(/^Bearer\s+(.+)$/i);
-    return match?.[1] || "";
-};
-
-const decodeJwtPayload = (token: string) => {
-    try {
-        const payload = token.split(".")[1];
-        if (!payload) return null;
-        const normalized = payload.replace(/-/g, "+").replace(/_/g, "/");
-        const padded = normalized.padEnd(
-            normalized.length + ((4 - (normalized.length % 4)) % 4),
-            "="
-        );
-        return JSON.parse(Buffer.from(padded, "base64").toString("utf8"));
-    } catch {
-        return null;
-    }
-};
-
-const getJwtIssuedAtMs = (ctx: any) => {
-    const payload = decodeJwtPayload(getBearerToken(ctx));
-    const iat = Number(payload?.iat);
-    return Number.isFinite(iat) ? iat * 1000 : null;
 };
 
 const toSafeRole = (role: any) =>
@@ -455,6 +444,85 @@ const isMinioConfigured = () =>
     !!process.env.MINIO_ACCESS_KEY &&
     !!process.env.MINIO_SECRET_KEY;
 
+/** Содержимое загруженного файла из MinIO либо из public/uploads. */
+const readUploadedFile = async (strapi: any, file: any): Promise<Buffer> => {
+    const key = `${file.hash}${file.ext}`;
+    if (!isMinioConfigured()) {
+        return readFile(path.join(strapi.dirs.static.public, "uploads", key));
+    }
+    const response = await makeS3Client().send(
+        new GetObjectCommand({ Bucket: process.env.MINIO_BUCKET, Key: key })
+    );
+    return Buffer.from(await response.Body!.transformToByteArray());
+};
+
+const findUploadedFile = (strapi: any, where: any) =>
+    strapi.db.query("plugin::upload.file").findOne({ where });
+
+/**
+ * Новый файл документа должен быть загруженным PDF, который не принадлежит
+ * другому документу.
+ */
+const requireOwnPdf = async (
+    strapi: any,
+    fileId: number,
+    documentId: number | null
+) => {
+    const file = await findUploadedFile(strapi, { id: fileId });
+    if (!file) throw new WorkflowError(400, "Загруженный файл не найден");
+
+    const usedBy = await strapi.db.query("api::document.document").findOne({
+        where: {
+            $or: [
+                { currentFile: { id: fileId } },
+                { originalFile: { id: fileId } },
+            ],
+            ...(documentId ? { id: { $ne: documentId } } : {}),
+        },
+        select: ["id"],
+    });
+    if (usedBy) {
+        throw new WorkflowError(403, "Файл уже используется в другом документе");
+    }
+
+    const content = await readUploadedFile(strapi, file);
+    if (content.toString("latin1", 0, 4) !== "%PDF") {
+        throw new WorkflowError(400, "Файл документа не является PDF");
+    }
+    return content;
+};
+
+/**
+ * Проверяет, что CMS подписывает именно этот документ, и записывает в запись
+ * о подписи данные с сервера, а не присланные клиентом.
+ */
+const verifySignatureEntry = async (
+    strapi: any,
+    signature: any,
+    signedContent: Buffer
+) => {
+    if (!signature?.cmsFileUrl) return;
+    const file = await findUploadedFile(strapi, { url: signature.cmsFileUrl });
+    if (!file) throw new WorkflowError(400, "Файл подписи CMS не найден");
+
+    const cms = await readUploadedFile(strapi, file);
+    if (!cmsMatchesDocument(cms, signedContent)) {
+        throw new WorkflowError(
+            409,
+            "Подпись не соответствует текущей версии документа. Откройте его заново и подпишите ещё раз."
+        );
+    }
+    signature.cmsFileName = file.name;
+    signature.iin = extractIin(cms);
+};
+
+const sendWorkflowError = (ctx: any, error: any) => {
+    if (!(error instanceof WorkflowError)) throw error;
+    if (error.status === 400) return ctx.badRequest(error.message);
+    if (error.status === 403) return ctx.forbidden(error.message);
+    return ctx.conflict(error.message);
+};
+
 /**
  * Строит абсолютный URL для файла, отдаваемого локальным провайдером Strapi.
  * В dev без MinIO файлы лежат в public/uploads/, и в media-объекте поле
@@ -690,16 +758,6 @@ const getAssignedUserIdsFromSigners = (signers: any[]) =>
                 .filter((userId) => Number.isFinite(userId) && userId > 0)
         )
     );
-
-const getRequestIp = (ctx: any) =>
-    String(
-        ctx.request.headers["x-forwarded-for"] ||
-            ctx.request.ip ||
-            ctx.req?.socket?.remoteAddress ||
-            ""
-    )
-        .split(",")[0]
-        .trim();
 
 const createAuditLog = async (
     strapi: any,
@@ -1448,34 +1506,6 @@ const isIpAllowed = (requestIp: string, ranges: any) => {
         return false;
     });
 };
-
-const getClientSessionVersion = (ctx: any) => {
-    const raw =
-        ctx.request.headers["x-session-version"] ||
-        ctx.request.body?.sessionVersion ||
-        ctx.query?.sessionVersion;
-    const value = Array.isArray(raw) ? raw[0] : raw;
-    const parsed = Number.parseInt(String(value || ""), 10);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-};
-
-const isClientSessionCurrent = (ctx: any, user: any) => {
-    const clientVersion = getClientSessionVersion(ctx);
-    const serverVersion = Number(user?.sessionVersion || 1);
-    return !clientVersion || clientVersion >= serverVersion;
-};
-
-function isActiveUserSession(ctx: any, user: any) {
-    if (!user || user.blocked) return false;
-
-    const forcedLogoutMs = getDateTime(user.forcedLogoutAt);
-    const tokenIssuedAtMs = getJwtIssuedAtMs(ctx);
-    if (forcedLogoutMs && (!tokenIssuedAtMs || tokenIssuedAtMs < forcedLogoutMs)) {
-        return false;
-    }
-
-    return isClientSessionCurrent(ctx, user);
-}
 
 const toSafeSecuritySession = (user: any, settings: any) => {
     const lastSeenMs = getDateTime(user.lastSeenAt);
@@ -2414,14 +2444,81 @@ const findDocumentForAccess = async (strapi: any, id: string | number) => {
     return documents?.[0] || null;
 };
 
-const canReadOrUpdateDocument = (document: any, user: any, isAdmin: boolean) => {
-    if (isAdmin) return true;
-    const isCreator = Number(document.creator?.id) === Number(user.id);
-    const isAssigned = (document.assigned_users as any[])?.some(
-        (assignedUser) => Number(assignedUser.id) === Number(user.id)
-    );
-    return isCreator || isAssigned;
+/**
+ * Выполняет запись, удерживая строку документа. Без блокировки два подписанта,
+ * сохранившие подпись одновременно, затирали подписи друг друга.
+ */
+const withDocumentLock = <T>(
+    strapi: any,
+    documentId: number,
+    work: () => Promise<T>
+): Promise<T> =>
+    strapi.db.transaction(async ({ trx }: any) => {
+        await strapi.db
+            .queryBuilder("api::document.document")
+            .where({ id: documentId })
+            .select("id")
+            .transacting(trx)
+            .forUpdate()
+            .execute();
+        return work();
+    });
+
+/**
+ * Документ для выдачи его файлов. Доступ тот же, что и к самому документу;
+ * при отказе ответ уже записан в ctx.
+ */
+const getReadableDocument = async (ctx: any, strapi: any, id: string) => {
+    const fullUser = await getAuthenticatedUser(strapi, ctx.state.user.id);
+    if (!isActiveUserSession(ctx, fullUser)) {
+        ctx.unauthorized("Сессия завершена администратором");
+        return null;
+    }
+    const document = await strapi.documents("api::document.document").findOne({
+        documentId: id,
+        populate: getDocumentPopulate(),
+    });
+    if (!document) {
+        ctx.notFound("Документ не найден");
+        return null;
+    }
+    if (!(await canReadDocumentWithPermissions(strapi, document, fullUser))) {
+        ctx.forbidden("Нет доступа к этому документу");
+        return null;
+    }
+    return { document };
 };
+
+/** Почему этих людей нельзя назначить подписантами; null — можно. */
+const getSignersProblem = async (strapi: any, signerIds: number[]) => {
+    const users = await strapi.db
+        .query("plugin::users-permissions.user")
+        .findMany({ where: { id: { $in: signerIds } }, populate: ["role"] });
+    if (users.length !== new Set(signerIds).size) {
+        return "Один или несколько подписантов не найдены";
+    }
+
+    const nameOf = (user: any) => user.fullName || user.username;
+    const blocked = users.filter((user: any) => user.blocked);
+    if (blocked.length > 0) {
+        return `Учётная запись заблокирована, выберите другого подписанта: ${blocked
+            .map(nameOf)
+            .join(", ")}`;
+    }
+
+    const cannotSign: string[] = [];
+    for (const user of users) {
+        if (!(await hasUserRolePermission(strapi, user, "signDocuments"))) {
+            cannotSign.push(nameOf(user));
+        }
+    }
+    return cannotSign.length > 0
+        ? `Роль не позволяет подписывать документы: ${cannotSign.join(", ")}`
+        : null;
+};
+
+const DOCUMENT_CHANGED_MESSAGE =
+    "Документ изменился, пока вы его подписывали. Откройте его заново и подпишите актуальную версию.";
 
 const countSignedHistory = (history: any) =>
     Array.isArray(history)
@@ -2751,20 +2848,11 @@ export default factories.createCoreController(
                 return ctx.badRequest("Список подписантов содержит некорректные данные");
             }
 
-            const activeSigners = await strapi.db
-                .query("plugin::users-permissions.user")
-                .findMany({
-                    where: {
-                        id: { $in: signerIds },
-                        blocked: false,
-                    },
-                    select: ["id"],
-                });
-            if (activeSigners.length !== signerIds.length) {
-                return ctx.badRequest(
-                    "Один или несколько подписантов не найдены либо заблокированы"
-                );
-            }
+            const signersProblem = await getSignersProblem(
+                strapi,
+                signerIds as number[]
+            );
+            if (signersProblem) return ctx.badRequest(signersProblem);
 
             const normalized = await normalizeCreateDocumentByTypeRules(
                 strapi,
@@ -2813,13 +2901,29 @@ export default factories.createCoreController(
             );
             if (normalizedByType.error) return ctx.badRequest(normalizedByType.error);
 
-            ctx.request.body = {
-                ...ctx.request.body,
-                data: {
-                    ...normalizedByType.data,
-                    creator: user.id,
-                },
-            };
+            try {
+                const { data, signature } = buildDocumentForCreate(
+                    normalizedByType.data,
+                    fullUser
+                );
+                const signersProblem = await getSignersProblem(
+                    strapi,
+                    data.assigned_users
+                );
+                if (signersProblem) throw new WorkflowError(400, signersProblem);
+                const original = await requireOwnPdf(
+                    strapi,
+                    data.originalFile,
+                    null
+                );
+                if (data.currentFile !== data.originalFile) {
+                    await requireOwnPdf(strapi, data.currentFile, null);
+                }
+                await verifySignatureEntry(strapi, signature, original);
+                ctx.request.body = { ...ctx.request.body, data };
+            } catch (error) {
+                return sendWorkflowError(ctx, error);
+            }
 
             const response = await super.create(ctx);
             const responseData =
@@ -2899,12 +3003,56 @@ export default factories.createCoreController(
                 Number((document as any).currentFile?.id) !==
                     Number(expectedCurrentFileId)
             ) {
-                return ctx.conflict(
-                    "Документ изменился, пока вы его подписывали. Откройте его заново и подпишите актуальную версию."
-                );
+                return ctx.conflict(DOCUMENT_CHANGED_MESSAGE);
             }
 
-            const response = await super.update(ctx);
+            try {
+                const { data, signature } = resolveDocumentUpdate(
+                    document,
+                    fullUser,
+                    updateData
+                );
+                if (data.currentFile) {
+                    // Автор подписывает новую версию, остальные — текущую.
+                    const signedFileId =
+                        data.originalFile || (document as any).currentFile?.id;
+                    const newOriginal = data.originalFile
+                        ? await requireOwnPdf(strapi, data.originalFile, document.id)
+                        : null;
+                    await requireOwnPdf(strapi, data.currentFile, document.id);
+                    if (signature?.cmsFileUrl) {
+                        const signedContent =
+                            newOriginal ||
+                            (await readUploadedFile(
+                                strapi,
+                                await findUploadedFile(strapi, {
+                                    id: signedFileId,
+                                })
+                            ));
+                        await verifySignatureEntry(
+                            strapi,
+                            signature,
+                            signedContent
+                        );
+                    }
+                }
+                ctx.request.body = { data };
+            } catch (error) {
+                return sendWorkflowError(ctx, error);
+            }
+
+            // Решение принято по ранее прочитанному состоянию. Перед записью
+            // убеждаемся под блокировкой, что его никто не успел изменить.
+            const saved = await withDocumentLock(strapi, document.id as number, async () => {
+                const fresh = await findDocumentForAccess(
+                    strapi,
+                    document.documentId
+                );
+                if (!isSameWorkflowState(document, fresh)) return null;
+                return { response: await super.update(ctx) };
+            });
+            if (!saved) return ctx.conflict(DOCUMENT_CHANGED_MESSAGE);
+            const { response } = saved;
             const updated = await getDocumentByNumericOrDocumentId(
                 strapi,
                 document.id,
@@ -2999,7 +3147,17 @@ export default factories.createCoreController(
                 return ctx.forbidden("Ваша роль не может удалять этот документ");
             }
 
-            const response = await super.delete(ctx);
+            const removal = await withDocumentLock(strapi, document.id as number, async () => {
+                const fresh = await findDocumentForAccess(
+                    strapi,
+                    document.documentId
+                );
+                const restriction = isAdmin ? null : getDeleteRestriction(fresh);
+                if (restriction) return { restriction };
+                return { response: await super.delete(ctx) };
+            });
+            if ("restriction" in removal) return ctx.forbidden(removal.restriction);
+            const { response } = removal;
             await createAuditLog(strapi, ctx, "document_deleted", {
                 document,
                 metadata: { title: document.title, status: document.status },
@@ -3260,6 +3418,34 @@ export default factories.createCoreController(
         },
 
         /**
+         * GET /api/documents/pending-count
+         *
+         * Счётчик в меню опрашивается каждые 30 секунд, поэтому читаем только
+         * нужные колонки, а не все документы со связями.
+         */
+        async countMyPending(ctx) {
+            const user = ctx.state.user;
+            if (!user) return ctx.unauthorized("Необходима авторизация");
+
+            const documents = await strapi.db
+                .query("api::document.document")
+                .findMany({
+                    where: {
+                        assigned_users: { id: user.id },
+                        status: { $in: ["pending", "in_progress"] },
+                    },
+                    select: ["id", "status", "signatureSequential", "signers"],
+                });
+            return ctx.send({
+                data: {
+                    count: documents.filter((document: any) =>
+                        isSignerTurn(document, user.id)
+                    ).length,
+                },
+            });
+        },
+
+        /**
          * GET /api/documents/mine?role=creator|assigned|all
          *
          * Возвращает документы, относящиеся к текущему пользователю.
@@ -3304,6 +3490,16 @@ export default factories.createCoreController(
                 filters = { assigned_users: { id: user.id } };
             } else {
                 filters = permissionFilters;
+            }
+
+            // Экрану «На подпись» завершённые документы не нужны.
+            if (ctx.query.active) {
+                filters = {
+                    $and: [
+                        ...(filters ? [filters] : []),
+                        { status: { $in: ["pending", "in_progress"] } },
+                    ],
+                };
             }
 
             // КРИТИЧНО: для creator явно перечисляем безопасные поля.
@@ -3965,28 +4161,39 @@ export default factories.createCoreController(
                 return ctx.badRequest("Укажите причину отмены документа");
             }
 
-            const document = await getDocumentByNumericOrDocumentId(strapi, id, [
-                "creator",
-                "assigned_users",
-            ]);
+            const document = await getDocumentByNumericOrDocumentId(strapi, id, {
+                creator: { populate: ["department"] },
+                assigned_users: true,
+            });
             if (!document) return ctx.notFound("Документ не найден");
-            if (!ACTIVE_DOCUMENT_STATUSES.has(document.status)) {
-                return ctx.badRequest("Этот документ уже нельзя отменить");
+            if (!(await canReadDocumentWithPermissions(strapi, document, admin))) {
+                return ctx.forbidden("Нет доступа к этому документу");
             }
 
-            await strapi.db.query("api::document.document").update({
-                where: { id: document.id },
-                data: {
-                    status: "cancelled",
-                    cancellationReason: reason,
-                    adminActionHistory: appendAdminAction(
-                        document,
-                        admin,
-                        "cancel",
-                        { reason }
-                    ),
-                },
+            const cancelled = await withDocumentLock(strapi, document.id, async () => {
+                const fresh = await getDocumentByNumericOrDocumentId(
+                    strapi,
+                    document.id
+                );
+                if (!ACTIVE_DOCUMENT_STATUSES.has(fresh?.status)) return false;
+                await strapi.db.query("api::document.document").update({
+                    where: { id: document.id },
+                    data: {
+                        status: "cancelled",
+                        cancellationReason: reason,
+                        adminActionHistory: appendAdminAction(
+                            fresh,
+                            admin,
+                            "cancel",
+                            { reason }
+                        ),
+                    },
+                });
+                return true;
             });
+            if (!cancelled) {
+                return ctx.badRequest("Этот документ уже нельзя отменить");
+            }
 
             strapi.log.info(
                 `[app-admin] user=${admin.id} cancelled document=${document.id}`
@@ -4042,6 +4249,8 @@ export default factories.createCoreController(
 
             if (!document) return ctx.notFound("Документ не найден");
             if (!newUser) return ctx.notFound("Новый подписант не найден");
+            const newSignerProblem = await getSignersProblem(strapi, [toUserId]);
+            if (newSignerProblem) return ctx.badRequest(newSignerProblem);
             if (!ACTIVE_DOCUMENT_STATUSES.has(document.status)) {
                 return ctx.badRequest("В этом статусе нельзя переназначить подписанта");
             }
@@ -4086,25 +4295,43 @@ export default factories.createCoreController(
             );
 
             const assignedUserIds = getAssignedUserIdsFromSigners(updatedSigners);
-            await strapi.db.query("api::document.document").update({
-                where: { id: document.id },
-                data: {
-                    signers: updatedSigners,
-                    assigned_users: assignedUserIds,
-                    adminActionHistory: appendAdminAction(
-                        document,
-                        admin,
-                        "reassign_signer",
-                        {
-                            reason,
-                            fromUserId,
-                            fromUserName: previousSigner.userName,
-                            toUserId: newUser.id,
-                            toUserName: newUser.fullName || newUser.username,
-                        }
-                    ),
-                },
+            const reassigned = await withDocumentLock(strapi, document.id, async () => {
+                const fresh = await getDocumentByNumericOrDocumentId(
+                    strapi,
+                    document.id
+                );
+                if (
+                    fresh?.status !== document.status ||
+                    JSON.stringify(fresh?.signers) !== JSON.stringify(document.signers)
+                ) {
+                    return false;
+                }
+                await strapi.db.query("api::document.document").update({
+                    where: { id: document.id },
+                    data: {
+                        signers: updatedSigners,
+                        assigned_users: assignedUserIds,
+                        adminActionHistory: appendAdminAction(
+                            document,
+                            admin,
+                            "reassign_signer",
+                            {
+                                reason,
+                                fromUserId,
+                                fromUserName: previousSigner.userName,
+                                toUserId: newUser.id,
+                                toUserName: newUser.fullName || newUser.username,
+                            }
+                        ),
+                    },
+                });
+                return true;
             });
+            if (!reassigned) {
+                return ctx.conflict(
+                    "Документ только что изменился. Обновите страницу и повторите."
+                );
+            }
 
             strapi.log.info(
                 `[app-admin] user=${admin.id} reassigned signer document=${document.id} from=${fromUserId} to=${toUserId}`
@@ -5430,7 +5657,7 @@ export default factories.createCoreController(
         /**
          * GET /api/documents/:id/file-url?file=current|original
          * Returns a pre-signed MinIO URL for the document's main file (15 min TTL).
-         * Accessible only to the document creator or assigned users.
+         * Accessible to everyone who may read the document itself.
          */
         async getFileUrl(ctx) {
             const user = ctx.state.user;
@@ -5439,31 +5666,9 @@ export default factories.createCoreController(
             const { id } = ctx.params;
             const fileType = (ctx.query.file as string) || "current";
 
-            const document = await strapi
-                .documents("api::document.document")
-                .findOne({
-                    documentId: id,
-                    populate: [
-                        "currentFile",
-                        "originalFile",
-                        "creator",
-                        "assigned_users",
-                    ],
-                });
-
-            if (!document) return ctx.notFound("Документ не найден");
-
-            const isCreator = document.creator?.id === user.id;
-            const isAssigned = (document.assigned_users as any[])?.some(
-                (u) => u.id === user.id
-            );
-            const fullUser = await getAuthenticatedUser(strapi, user.id);
-            const isAdmin = isAppAdminRole(fullUser?.role);
-            if (!isActiveUserSession(ctx, fullUser)) {
-                return ctx.unauthorized("Сессия завершена администратором");
-            }
-            if (!isCreator && !isAssigned && !isAdmin)
-                return ctx.forbidden("Нет доступа к этому документу");
+            const access = await getReadableDocument(ctx, strapi, id);
+            if (!access) return;
+            const { document } = access;
 
             const file =
                 fileType === "original"
@@ -5496,7 +5701,7 @@ export default factories.createCoreController(
          * GET /api/documents/:id/presign?key=<objectKey>
          * Returns a pre-signed MinIO URL for any file associated with a document
          * (e.g. CMS signature files stored in signatureHistory).
-         * Accessible only to the document creator or assigned users.
+         * Accessible to everyone who may read the document itself.
          */
         async presignUrl(ctx) {
             const user = ctx.state.user;
@@ -5506,26 +5711,12 @@ export default factories.createCoreController(
             const key = ctx.query.key as string;
             if (!key) return ctx.badRequest("Параметр key обязателен");
 
-            const document = await strapi
-                .documents("api::document.document")
-                .findOne({
-                    documentId: id,
-                    populate: ["creator", "assigned_users"],
-                });
-
-            if (!document) return ctx.notFound("Документ не найден");
-
-            const isCreator = document.creator?.id === user.id;
-            const isAssigned = (document.assigned_users as any[])?.some(
-                (u) => u.id === user.id
-            );
-            const fullUser = await getAuthenticatedUser(strapi, user.id);
-            const isAdmin = isAppAdminRole(fullUser?.role);
-            if (!isActiveUserSession(ctx, fullUser)) {
-                return ctx.unauthorized("Сессия завершена администратором");
+            const access = await getReadableDocument(ctx, strapi, id);
+            if (!access) return;
+            // Подписываем ссылки только на файлы самого документа.
+            if (!getDocumentFileKeys(access.document).has(key)) {
+                return ctx.forbidden("Файл не относится к этому документу");
             }
-            if (!isCreator && !isAssigned && !isAdmin)
-                return ctx.forbidden("Нет доступа к этому документу");
 
             // Dev / локальный провайдер: MinIO нет — ключ трактуем как
             // относительный путь внутри public/uploads/ и отдаём прямой URL.

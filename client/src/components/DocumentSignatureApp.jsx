@@ -13,6 +13,7 @@ import EdsSignature from "./EdsSignature";
 import { useToast } from "./Toast";
 import { reportDocumentSignatureError } from "../api/documents";
 import { getCurrentUser } from "../api/auth";
+import { isPdfFileName } from "../lib/pdfFile";
 
 const getUserFullName = () => {
     return getCurrentUser()?.fullName || "";
@@ -343,7 +344,7 @@ export default function DocumentSignatureApp({
         const uploadedFile = e.target.files[0];
         if (!uploadedFile) return;
 
-        if (!uploadedFile.name.endsWith(".pdf")) {
+        if (!isPdfFileName(uploadedFile.name)) {
             toast.warning("Пожалуйста, загрузите документ в формате .pdf");
             return;
         }

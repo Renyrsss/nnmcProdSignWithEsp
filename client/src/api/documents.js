@@ -42,9 +42,10 @@ export const isMyTurnToSign = (doc, userId) => {
 // Получить документы текущего пользователя через серверный эндпоинт.
 // Авторизация и distinct-фильтрация выполняются на сервере, здесь только
 // HTTP-вызов. role: 'creator' | 'assigned' | 'all'.
-const fetchMine = async (role) => {
+const fetchMine = async (role, { activeOnly = false } = {}) => {
     const token = getToken();
-    const response = await axios.get(`${getApiRoot()}/documents/mine?role=${role}`, {
+    const active = activeOnly ? "&active=1" : "";
+    const response = await axios.get(`${getApiRoot()}/documents/mine?role=${role}${active}`, {
         headers: { Authorization: `Bearer ${token}` },
     });
     return response.data?.data || [];
@@ -55,15 +56,39 @@ export const getMyDocuments = async () => {
     return fetchMine("all");
 };
 
-// Документы, назначенные мне на подпись (для вкладки "На подпись").
-export const getPendingDocuments = async () => {
-    return fetchMine("assigned");
-};
-
+// Документы, где сейчас моя очередь подписывать (для вкладки "На подпись").
 export const getActionablePendingDocuments = async () => {
     const user = getCurrentUser();
-    const allPending = await getPendingDocuments();
-    return allPending.filter((doc) => isMyTurnToSign(doc, user.id));
+    const assigned = await fetchMine("assigned", { activeOnly: true });
+    return assigned.filter((doc) => isMyTurnToSign(doc, user.id));
+};
+
+// Количество таких документов для счётчика в меню.
+export const getPendingCount = async () => {
+    try {
+        const response = await axios.get(`${getApiRoot()}/documents/pending-count`, {
+            headers: { Authorization: `Bearer ${getToken()}` },
+        });
+        return response.data.data.count;
+    } catch (error) {
+        // Интерфейс общий для организаций: сервер одной из них может быть ещё
+        // без этого маршрута.
+        if (error.response?.status !== 404) throw error;
+        return (await getActionablePendingDocuments()).length;
+    }
+};
+
+// Один документ. id — числовой id или documentId (он приходит в ссылках из писем).
+export const getDocument = async (id) => {
+    try {
+        const response = await axios.get(
+            `${getApiRoot()}/documents/${encodeURIComponent(id)}`,
+            { headers: { Authorization: `Bearer ${getToken()}` } }
+        );
+        return response.data.data;
+    } catch (error) {
+        throw toDocumentApiError(error, "Не удалось загрузить документ");
+    }
 };
 
 // Создать документ
