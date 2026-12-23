@@ -41,6 +41,11 @@ const getUserName = (user) =>
 
 const getRoleName = (role) => role?.name || role?.type || "Без роли";
 
+const RISK_LABELS = {
+    login_failures: "Неудачные входы",
+    admin_ip_restricted: "Вход администратора с запрещённого адреса",
+};
+
 export default function AdminSecurityPage() {
     const [settings, setSettings] = useState(DEFAULT_SETTINGS);
     const [sessions, setSessions] = useState([]);
@@ -186,7 +191,7 @@ export default function AdminSecurityPage() {
                 </div>
             </div>
 
-            <div className='mb-6 grid grid-cols-1 gap-6 xl:grid-cols-[420px_1fr]'>
+            <div className='mb-6 grid grid-cols-1 gap-6 xl:grid-cols-[420px_minmax(0,1fr)]'>
                 <div className='rounded-xl bg-white p-6 shadow-sm'>
                     <div className='mb-5 flex items-center gap-2'>
                         <KeyRound className='h-5 w-5 text-indigo-600' />
@@ -248,6 +253,10 @@ export default function AdminSecurityPage() {
                                 placeholder='Не требуется'
                                 className='w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-transparent focus:ring-2 focus:ring-indigo-500'
                             />
+                            <p className='mt-1 text-xs text-gray-500'>
+                                По истечении срока доступен только профиль, пока
+                                пользователь не сменит пароль.
+                            </p>
                         </div>
 
                         <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
@@ -287,6 +296,10 @@ export default function AdminSecurityPage() {
                                     className='w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-transparent focus:ring-2 focus:ring-indigo-500'
                                 />
                             </div>
+                            <p className='text-xs text-gray-500 sm:col-span-2'>
+                                Порог риска — сколько неудачных входов за 15 минут
+                                попадает в подозрительные события.
+                            </p>
                         </div>
 
                         <label className='flex items-center gap-2 rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-700'>
@@ -496,14 +509,21 @@ export default function AdminSecurityPage() {
                                 className='rounded-lg border border-amber-100 bg-amber-50 p-4'>
                                 <div className='flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between'>
                                     <p className='text-sm font-semibold text-amber-900'>
-                                        {log.metadata?.reason || "security_suspicious_action"}
+                                        {RISK_LABELS[log.metadata?.reason] ||
+                                            "Подозрительное действие"}
+                                        {log.metadata?.failures
+                                            ? `: ${log.metadata.failures} за ${log.metadata.windowMinutes} мин`
+                                            : ""}
                                     </p>
                                     <p className='text-xs text-amber-700'>
                                         {formatDate(log.createdAt)}
                                     </p>
                                 </div>
                                 <p className='mt-1 text-sm text-amber-800'>
-                                    {log.actorName || "Система"} · {log.ip || "-"}
+                                    {log.actorName ||
+                                        log.targetUserName ||
+                                        "Неизвестный логин"}{" "}
+                                    · {log.ip || "-"}
                                 </p>
                             </div>
                         ))}

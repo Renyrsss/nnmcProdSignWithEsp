@@ -257,6 +257,7 @@ export const recordSecurityHeartbeat = async () => {
                 ...currentUser,
                 sessionVersion: heartbeat.sessionVersion || currentUser.sessionVersion,
                 lastSeenAt: heartbeat.lastSeenAt || currentUser.lastSeenAt,
+                passwordExpired: Boolean(heartbeat.passwordExpired),
             });
         }
         return heartbeat;
@@ -289,6 +290,7 @@ export const changeOwnPassword = async (
                 ...user,
                 sessionVersion: result.sessionVersion || user.sessionVersion,
                 forcedLogoutAt: result.forcedLogoutAt || user.forcedLogoutAt,
+                passwordExpired: false,
             });
         }
 
@@ -307,7 +309,7 @@ export const updateOwnProfile = async (fullName, phone) => {
             { headers: authHeaders() }
         );
         const updatedUser = response.data?.data;
-        if (updatedUser) storeUser(updatedUser);
+        if (updatedUser) storeUser({ ...getCurrentUser(), ...updatedUser });
         return updatedUser;
     } catch (error) {
         if ([401, 403].includes(error.response?.status)) logout();

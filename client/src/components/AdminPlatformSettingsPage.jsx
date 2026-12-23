@@ -213,7 +213,7 @@ export default function AdminPlatformSettingsPage() {
 
                         <div>
                             <label className='mb-1 block text-sm font-medium text-gray-700'>
-                                Шаблон штампа подписи
+                                Шаблон штампа ЭЦП
                             </label>
                             <textarea
                                 value={form.stampTemplate}
@@ -223,6 +223,11 @@ export default function AdminPlatformSettingsPage() {
                                 rows={4}
                                 className='w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-transparent focus:ring-2 focus:ring-indigo-500'
                             />
+                            <p className='mt-1 text-xs text-gray-500'>
+                                Переменные те же, до 5 строк, первая выделяется.
+                                Шаблон из вида документа важнее этого. У простой
+                                подписи штампа и QR-кода нет.
+                            </p>
                         </div>
                     </div>
                 </section>
@@ -243,7 +248,7 @@ export default function AdminPlatformSettingsPage() {
                             <input
                                 type='number'
                                 min='1'
-                                max='500'
+                                max='200'
                                 value={form.maxFileSizeMb}
                                 onChange={(event) =>
                                     updateField("maxFileSizeMb", event.target.value)
@@ -258,15 +263,12 @@ export default function AdminPlatformSettingsPage() {
                             </label>
                             <input
                                 value={form.allowedFileExtensions}
-                                onChange={(event) =>
-                                    updateField(
-                                        "allowedFileExtensions",
-                                        event.target.value
-                                    )
-                                }
-                                placeholder='.pdf'
-                                className='w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-transparent focus:ring-2 focus:ring-indigo-500'
+                                readOnly
+                                className='w-full rounded-lg border border-gray-300 bg-gray-100 px-3 py-2 text-sm text-gray-600'
                             />
+                            <p className='mt-1 text-xs text-gray-500'>
+                                Штамп и подпись ставятся только на PDF.
+                            </p>
                         </div>
 
                         <label className='flex items-center gap-3 rounded-lg border border-gray-200 p-3 sm:col-span-2'>
@@ -336,9 +338,7 @@ export default function AdminPlatformSettingsPage() {
 
                     <div className='space-y-3'>
                         {[
-                            ["internalNotifications", "Внутренние уведомления"],
                             ["emailNotifications", "Email-уведомления"],
-                            ["smsNotifications", "SMS-уведомления"],
                             [
                                 "notifyAuthorOnComplete",
                                 "Уведомлять автора после завершения",
@@ -443,11 +443,14 @@ export default function AdminPlatformSettingsPage() {
                         </h3>
                     </div>
 
+                    <p className='mb-3 text-xs leading-5 text-gray-500'>
+                        Действует для новых документов. Уже созданные
+                        подписываются тем способом, с которым их создали.
+                    </p>
                     <div className='space-y-3'>
                         {[
                             ["eds", "ЭЦП через NCALayer"],
                             ["simple", "Простая подпись"],
-                            ["combined", "Комбинированная подпись"],
                         ].map(([key, label]) => (
                             <label
                                 key={key}

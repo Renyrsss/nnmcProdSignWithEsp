@@ -1,14 +1,22 @@
 import React, { useState } from "react";
 import { CheckCircle, FileText, Loader2, Shield } from "lucide-react";
 import { getCurrentUser } from "../api/auth";
+import { getSigningSettings } from "../api/documents";
 import { signInPortions } from "../lib/batchSigning";
 import { createStampedPdf, loadStampFonts } from "../lib/signatureStamp";
+import { resolveStampTemplates } from "../lib/stampTemplate";
 
 /**
  * Подписывает несколько файлов автора за один ввод пароля.
  * onComplete получает результаты в том же порядке, что и files.
  */
-export default function BatchEdsSignature({ files, titles, onComplete }) {
+export default function BatchEdsSignature({
+    files,
+    titles,
+    documentType,
+    getDocumentUid,
+    onComplete,
+}) {
     const [isSigning, setIsSigning] = useState(false);
     const [message, setMessage] = useState("");
     const [error, setError] = useState("");
@@ -22,7 +30,11 @@ export default function BatchEdsSignature({ files, titles, onComplete }) {
         try {
             const user = getCurrentUser();
             const fullName = user?.fullName || user?.username || "";
-            const fonts = await loadStampFonts();
+            const [fonts, settings] = await Promise.all([
+                loadStampFonts(),
+                getSigningSettings(),
+            ]);
+            const templates = resolveStampTemplates(settings, documentType);
             const items = await Promise.all(
                 files.map(async (file) => ({
                     bytes: new Uint8Array(await file.arrayBuffer()),
@@ -43,15 +55,19 @@ export default function BatchEdsSignature({ files, titles, onComplete }) {
 
             setMessage("Пароль больше не нужен. Добавляем штампы...");
             const results = [];
-            for (const { bytes, signature } of items) {
-                const { certData, cmsBlob, hash } = signature;
+            for (const [index, { bytes, signature }] of items.entries()) {
+                const { certData, cmsBlob } = signature;
                 const stamped = await createStampedPdf({
                     originalBytes: bytes,
-                    signature: hash,
                     certData,
                     signatureIndex: 0,
                     userDisplayName: fullName,
                     fonts,
+                    stamp: {
+                        title: titles[index],
+                        uid: getDocumentUid(files[index]),
+                        ...templates,
+                    },
                 });
                 results.push({
                     pdf: new Blob([stamped], { type: "application/pdf" }),

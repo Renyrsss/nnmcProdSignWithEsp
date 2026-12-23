@@ -1,8 +1,17 @@
 import { factories } from "@strapi/strapi";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
+import { buildNotificationEmail } from "../../../utils/email-messages";
+import {
+    getActiveSignerIds,
+    isNotificationRelevant,
+    shouldRepeat,
+    uniqueNotificationRows,
+} from "../../../utils/notification-rules";
 
 const UID = "api::email-notification.email-notification" as any;
-const ACTIVE_DOCUMENT_STATUSES = new Set(["pending", "in_progress"]);
+const DOCUMENT_UID = "api::document.document" as any;
+const TEMPLATE_UID = "api::notification-template.notification-template" as any;
+const USER_UID = "plugin::users-permissions.user" as any;
 const BATCH_ID_PATTERN = /^[a-zA-Z0-9_-]{8,80}$/;
 
 let processorRunning = false;
@@ -20,14 +29,6 @@ const envFlag = (value: any, fallback = true) => {
     if (value === undefined || value === null || value === "") return fallback;
     return !["0", "false", "no", "off"].includes(String(value).toLowerCase());
 };
-
-const escapeHtml = (value: any) =>
-    String(value || "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#039;");
 
 const getClientUrl = () =>
     String(process.env.CLIENT_URL || process.env.FRONTEND_URL || "http://localhost:5173")
@@ -117,34 +118,6 @@ const addSeconds = (date: Date, seconds: number) =>
 const addMinutes = (date: Date, minutes: number) =>
     new Date(date.getTime() + minutes * 60000).toISOString();
 
-const getSigners = (document: any) =>
-    Array.isArray(document?.signers) ? document.signers : [];
-
-const getActiveSignerIds = (document: any): number[] => {
-    if (!document || !ACTIVE_DOCUMENT_STATUSES.has(document.status)) return [];
-
-    const signers = getSigners(document);
-    if (!document.signatureSequential) {
-        return Array.from(
-            new Set(
-                signers
-                    .filter((signer: any) => signer?.status === "pending")
-                    .map((signer: any) => Number(signer?.userId))
-                    .filter((userId: number) => Number.isFinite(userId) && userId > 0)
-            )
-        );
-    }
-
-    const active = signers.find((signer: any, index: number) => {
-        if (signer?.status !== "pending") return false;
-        return signers
-            .slice(0, index)
-            .every((previous: any) => previous?.status === "signed");
-    });
-    const userId = Number(active?.userId);
-    return Number.isFinite(userId) && userId > 0 ? [userId] : [];
-};
-
 const getActivationRound = (document: any) => {
     const history = Array.isArray(document?.signatureHistory)
         ? document.signatureHistory
@@ -153,24 +126,177 @@ const getActivationRound = (document: any) => {
 };
 
 const getSignedCount = (document: any) =>
-    getSigners(document).filter((signer: any) => signer?.status === "signed").length;
+    (Array.isArray(document?.signers) ? document.signers : []).filter(
+        (signer: any) => signer?.status === "signed"
+    ).length;
 
 const normalizeBatchKey = (value: any) => {
     const batchKey = String(value || "").trim();
     return BATCH_ID_PATTERN.test(batchKey) ? batchKey : null;
 };
 
+const getPlatformSettings = (strapi: any) =>
+    strapi.db
+        .query("api::platform-setting.platform-setting")
+        .findOne({ orderBy: { createdAt: "asc" } });
+
 const notificationsEnabled = async (strapi: any) => {
     if (!envFlag(process.env.DOCUMENT_EMAIL_NOTIFICATIONS_ENABLED, true)) {
         return false;
     }
-
-    const settings = await strapi.db
-        .query("api::platform-setting.platform-setting")
-        .findOne({ orderBy: { createdAt: "asc" } });
-
+    const settings = await getPlatformSettings(strapi);
     return settings ? settings.emailNotifications !== false : true;
 };
+
+const findEmailTemplates = (strapi: any, event: string): Promise<any[]> =>
+    strapi.db.query(TEMPLATE_UID).findMany({
+        where: { event, channel: "email", enabled: true },
+        orderBy: { id: "asc" },
+    });
+
+/** Письма, которые уходят и без шаблона: стандартный текст и получатели. */
+const DEFAULT_RECIPIENTS: Record<string, any> = {
+    manual_reminder: { pendingSigners: true },
+    document_completed: { author: true },
+    signature_error: { admins: true },
+};
+
+/** Есть ли у письма стандартный текст, если его шаблон выключили или удалили. */
+const hasDefaultText = (row: any) =>
+    Boolean(DEFAULT_RECIPIENTS[row.event]) ||
+    (row.event === "document_assigned" && row.context?.audience === "signer");
+
+type Recipient = {
+    userId: number;
+    email: string;
+    name: string;
+    audience: "signer" | "other";
+};
+
+const toRecipient = (
+    user: any,
+    audience: Recipient["audience"]
+): Recipient | null =>
+    user?.email && user.blocked !== true
+        ? {
+              userId: Number(user.id),
+              email: String(user.email).trim().toLowerCase(),
+              name: user.fullName || user.username || user.email,
+              audience,
+          }
+        : null;
+
+const USER_SELECT = ["id", "username", "fullName", "email", "blocked"];
+
+const findUsers = async (strapi: any, ids: number[]): Promise<any[]> =>
+    ids.length > 0
+        ? strapi.db.query(USER_UID).findMany({
+              where: { id: { $in: ids } },
+              select: USER_SELECT,
+          })
+        : [];
+
+/** Получатели по правилам шаблона, без повторов одного адреса. */
+const resolveRecipients = async (
+    strapi: any,
+    document: any,
+    rules: any,
+    signerId: number | null
+): Promise<Recipient[]> => {
+    const found: Array<Recipient | null> = [];
+
+    if (rules?.pendingSigners) {
+        const ids = getActiveSignerIds(document).filter(
+            (id) => !signerId || id === signerId
+        );
+        for (const user of await findUsers(strapi, ids)) {
+            found.push(toRecipient(user, "signer"));
+        }
+    }
+    if (rules?.allSigners) {
+        const ids = (Array.isArray(document.signers) ? document.signers : [])
+            .map((signer: any) => Number(signer?.userId))
+            .filter((id: number) => Number.isInteger(id) && id > 0);
+        for (const user of await findUsers(strapi, ids)) {
+            found.push(toRecipient(user, "other"));
+        }
+    }
+    if (rules?.author || rules?.departmentManager) {
+        const creatorId = Number(document.creator?.id);
+        const author = creatorId
+            ? await strapi.db.query(USER_UID).findOne({
+                  where: { id: creatorId },
+                  populate: { department: { populate: ["manager"] } },
+              })
+            : null;
+        if (rules.author) found.push(toRecipient(author, "other"));
+        if (rules.departmentManager) {
+            found.push(toRecipient(author?.department?.manager, "other"));
+        }
+    }
+    if (rules?.admins) {
+        const admins = await strapi.db.query(USER_UID).findMany({
+            where: {
+                role: {
+                    $or: [
+                        { type: "app_admin" },
+                        ...["admin", "administrator", "администратор"].map(
+                            (name) => ({ name: { $eqi: name } })
+                        ),
+                    ],
+                },
+            },
+            select: USER_SELECT,
+        });
+        for (const user of admins) found.push(toRecipient(user, "other"));
+    }
+    for (const email of Array.isArray(rules?.customEmails) ? rules.customEmails : []) {
+        found.push({ userId: 0, email, name: email, audience: "other" });
+    }
+
+    const unique = new Map<string, Recipient>();
+    for (const recipient of found) {
+        if (recipient && !unique.has(recipient.email)) {
+            unique.set(recipient.email, recipient);
+        }
+    }
+    return Array.from(unique.values());
+};
+
+const toDocumentSnapshot = (document: any) => ({
+    documentNumericId: document.id,
+    documentDocumentId: document.documentId || null,
+    documentUid: document.uid || null,
+    documentTitle: document.title || "Документ без названия",
+    documentDeadlineAt: document.signingDeadlineAt || null,
+    creatorName:
+        document.creator?.fullName ||
+        document.creator?.username ||
+        document.creator?.email ||
+        null,
+});
+
+/** Ставит письмо в очередь; повтор того же события не создаёт дубль. */
+const createOutboxRow = async (strapi: any, data: any): Promise<boolean> => {
+    const findExisting = () =>
+        strapi.db.query(UID).findOne({
+            where: { dedupKey: data.dedupKey },
+            select: ["id"],
+        });
+    if (await findExisting()) return false;
+    try {
+        await strapi.db.query(UID).create({
+            data: { status: "pending", attempts: 0, batchClosed: true, ...data },
+        });
+        return true;
+    } catch (error) {
+        if (!(await findExisting())) throw error;
+        return false;
+    }
+};
+
+const buildDedupKey = (event: string, parts: any[]) =>
+    `${event}:${createHash("sha256").update(JSON.stringify(parts)).digest("hex")}`;
 
 const formatDeadline = (value: any) => {
     if (!value) return "";
@@ -186,191 +312,14 @@ const formatDeadline = (value: any) => {
     }).format(date);
 };
 
-const buildDigestEmail = (rows: any[]) => {
-    const sorted = [...rows].sort((a, b) => {
-        const aDeadline = a.documentDeadlineAt
-            ? new Date(a.documentDeadlineAt).getTime()
-            : Number.POSITIVE_INFINITY;
-        const bDeadline = b.documentDeadlineAt
-            ? new Date(b.documentDeadlineAt).getTime()
-            : Number.POSITIVE_INFINITY;
-        return aDeadline - bDeadline || Number(a.id) - Number(b.id);
+const buildMessage = (event: string, rows: any[], template: any) =>
+    buildNotificationEmail(event, rows, template, {
+        maxItems: getMaxDigestItems(),
+        documentUrl: (id) =>
+            buildClientUrl(`/documents/${encodeURIComponent(id)}`),
+        listUrl: buildClientUrl("/documents"),
+        formatDate: formatDeadline,
     });
-    const count = sorted.length;
-    const visibleRows = sorted.slice(0, getMaxDigestItems());
-    const remaining = count - visibleRows.length;
-    const recipientName = rows[0]?.recipientName || "пользователь";
-    const singleDocumentId =
-        rows[0]?.documentDocumentId || rows[0]?.documentNumericId;
-    const actionUrl =
-        count === 1 && singleDocumentId
-            ? buildClientUrl(
-                  `/documents/${encodeURIComponent(singleDocumentId)}`
-              )
-            : buildClientUrl("/documents");
-    const subject =
-        count === 1
-            ? `Новый документ на подпись: ${String(
-                  rows[0].documentTitle
-              ).slice(0, 120)}`
-            : `Новые документы на подпись — ${count}`;
-
-    const textItems = visibleRows.map((row, index) => {
-        const deadline = formatDeadline(row.documentDeadlineAt);
-        return `${index + 1}. ${row.documentTitle}${deadline ? ` — до ${deadline}` : ""}`;
-    });
-    const text = [
-        `Здравствуйте, ${recipientName}!`,
-        "",
-        count === 1
-            ? "Вам назначен новый документ на подпись."
-            : `Количество новых документов на подпись: ${count}.`,
-        "",
-        ...textItems,
-        ...(remaining > 0 ? [`И ещё: ${remaining}.`] : []),
-        "",
-        `Открыть документы: ${actionUrl}`,
-        "",
-        "Для открытия подключитесь к корпоративной сети или VPN.",
-        "Это автоматическое письмо. Документы не прикладываются из соображений безопасности.",
-    ].join("\n");
-
-    const listItems = visibleRows
-        .map((row) => {
-            const deadline = formatDeadline(row.documentDeadlineAt);
-            const meta = [
-                row.documentUid ? `ID ${escapeHtml(row.documentUid)}` : "",
-                row.creatorName ? `от ${escapeHtml(row.creatorName)}` : "",
-                deadline ? `до ${escapeHtml(deadline)}` : "",
-            ].filter(Boolean);
-            return `<li style="margin:0 0 12px"><strong>${escapeHtml(
-                row.documentTitle
-            )}</strong>${meta.length ? `<br><span style="color:#667085;font-size:13px">${meta.join(" · ")}</span>` : ""}</li>`;
-        })
-        .join("");
-
-    const html = `<!doctype html>
-<html lang="ru">
-<head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <style>
-    @media only screen and (max-width:600px) {
-      .email-shell { padding:16px 0 !important; }
-      .email-card { width:100% !important; max-width:100% !important; }
-      .email-header, .email-content { padding-left:20px !important; padding-right:20px !important; }
-      .email-title { font-size:21px !important; }
-    }
-  </style>
-</head>
-<body style="margin:0;background:#f4f6fb;font-family:Arial,sans-serif;color:#1f2937">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="width:100%;background:#f4f6fb">
-    <tr><td class="email-shell" align="center" style="padding:32px 16px">
-      <table class="email-card" role="presentation" width="100%" cellspacing="0" cellpadding="0" style="width:100%;max-width:640px;table-layout:fixed;background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 8px 30px rgba(16,24,40,.08)">
-        <tr><td class="email-header" style="padding:28px 32px;background:#4f35f5;color:#fff;overflow-wrap:anywhere;word-break:break-word">
-          <div style="font-size:14px;opacity:.85">Электронная подпись</div>
-          <h1 class="email-title" style="margin:8px 0 0;font-size:24px;line-height:1.3;overflow-wrap:anywhere;word-break:break-word">${count === 1 ? "Новый документ на подпись" : `Документы на подпись: ${count}`}</h1>
-        </td></tr>
-        <tr><td class="email-content" style="padding:30px 32px;overflow-wrap:anywhere;word-break:break-word">
-          <p style="margin:0 0 20px;font-size:16px">Здравствуйте, ${escapeHtml(recipientName)}!</p>
-          <p style="margin:0 0 20px;color:#475467;line-height:1.6">${count === 1 ? "Вам назначен новый документ на подпись." : `Количество новых документов: <strong>${count}</strong>. Мы объединили их в одно письмо, чтобы не перегружать вашу почту.`}</p>
-          <ol style="margin:0 0 20px;padding-left:22px;line-height:1.45">${listItems}</ol>
-          ${remaining > 0 ? `<p style="margin:0 0 22px;color:#667085">И ещё: ${remaining}.</p>` : ""}
-          <a href="${escapeHtml(actionUrl)}" style="display:inline-block;padding:13px 22px;border-radius:10px;background:#4f35f5;color:#fff;text-decoration:none;font-weight:700">${count === 1 ? "Открыть документ" : "Перейти к документам"}</a>
-          <div style="margin-top:24px;padding:14px 16px;border-radius:10px;background:#f8f9fc;color:#667085;font-size:13px;line-height:1.5">Для открытия подключитесь к корпоративной сети или VPN. Документы не прикладываются к письму из соображений безопасности.</div>
-        </td></tr>
-      </table>
-    </td></tr>
-  </table>
-</body>
-</html>`;
-
-    return { subject, text, html };
-};
-
-const buildUnsignedReminderEmail = (rows: any[]) => {
-    const sorted = [...rows].sort((a, b) => {
-        const aDeadline = a.documentDeadlineAt
-            ? new Date(a.documentDeadlineAt).getTime()
-            : Number.POSITIVE_INFINITY;
-        const bDeadline = b.documentDeadlineAt
-            ? new Date(b.documentDeadlineAt).getTime()
-            : Number.POSITIVE_INFINITY;
-        return aDeadline - bDeadline || Number(a.id) - Number(b.id);
-    });
-    const count = sorted.length;
-    const visibleRows = sorted.slice(0, getMaxDigestItems());
-    const remaining = count - visibleRows.length;
-    const recipientName = rows[0]?.recipientName || "пользователь";
-    const actionUrl = buildClientUrl("/documents");
-    const subject = `Напоминание: документы ожидают вашей подписи — ${count}`;
-    const textItems = visibleRows.map((row, index) => {
-        const deadline = formatDeadline(row.documentDeadlineAt);
-        return `${index + 1}. ${row.documentTitle}${deadline ? ` — до ${deadline}` : ""}`;
-    });
-    const text = [
-        `Здравствуйте, ${recipientName}!`,
-        "",
-        `На конец рабочего дня вашей подписи ожидают документы: ${count}.`,
-        "",
-        ...textItems,
-        ...(remaining > 0 ? [`И ещё: ${remaining}.`] : []),
-        "",
-        `Перейти к документам: ${actionUrl}`,
-        "",
-        "Это одно ежедневное напоминание. Если вы уже всё подписали, письмо завтра не придёт.",
-        "Для открытия подключитесь к корпоративной сети или VPN.",
-    ].join("\n");
-    const listItems = visibleRows
-        .map((row) => {
-            const deadline = formatDeadline(row.documentDeadlineAt);
-            const meta = [
-                row.documentUid ? `ID ${escapeHtml(row.documentUid)}` : "",
-                row.creatorName ? `от ${escapeHtml(row.creatorName)}` : "",
-                deadline ? `до ${escapeHtml(deadline)}` : "",
-            ].filter(Boolean);
-            return `<li style="margin:0 0 12px"><strong>${escapeHtml(
-                row.documentTitle
-            )}</strong>${meta.length ? `<br><span style="color:#667085;font-size:13px">${meta.join(" · ")}</span>` : ""}</li>`;
-        })
-        .join("");
-
-    const html = `<!doctype html>
-<html lang="ru">
-<head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <style>
-    @media only screen and (max-width:600px) {
-      .email-shell { padding:16px 0 !important; }
-      .email-card { width:100% !important; max-width:100% !important; }
-      .email-header, .email-content { padding-left:20px !important; padding-right:20px !important; }
-      .email-title { font-size:21px !important; }
-    }
-  </style>
-</head>
-<body style="margin:0;background:#f4f6fb;font-family:Arial,sans-serif;color:#1f2937">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="width:100%;background:#f4f6fb">
-    <tr><td class="email-shell" align="center" style="padding:32px 16px">
-      <table class="email-card" role="presentation" width="100%" cellspacing="0" cellpadding="0" style="width:100%;max-width:640px;table-layout:fixed;background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 8px 30px rgba(16,24,40,.08)">
-        <tr><td class="email-header" style="padding:28px 32px;background:#4f35f5;color:#fff;overflow-wrap:anywhere;word-break:break-word">
-          <div style="font-size:14px;opacity:.85">Электронная подпись · ежедневное напоминание</div>
-          <h1 class="email-title" style="margin:8px 0 0;font-size:24px;line-height:1.3">Документы ожидают вашей подписи</h1>
-        </td></tr>
-        <tr><td class="email-content" style="padding:30px 32px;overflow-wrap:anywhere;word-break:break-word">
-          <p style="margin:0 0 20px;font-size:16px">Здравствуйте, ${escapeHtml(recipientName)}!</p>
-          <p style="margin:0 0 20px;color:#475467;line-height:1.6">На конец рабочего дня неподписанными остаются документы: <strong>${count}</strong>.</p>
-          <ol style="margin:0 0 20px;padding-left:22px;line-height:1.45">${listItems}</ol>
-          ${remaining > 0 ? `<p style="margin:0 0 22px;color:#667085">И ещё: ${remaining}.</p>` : ""}
-          <a href="${escapeHtml(actionUrl)}" style="display:inline-block;padding:13px 22px;border-radius:10px;background:#4f35f5;color:#fff;text-decoration:none;font-weight:700">Перейти к документам</a>
-          <div style="margin-top:24px;padding:14px 16px;border-radius:10px;background:#f8f9fc;color:#667085;font-size:13px;line-height:1.5">Это одно ежедневное напоминание. Письмо отправляется только при наличии документов, где сейчас ваша очередь подписывать. Для открытия подключитесь к корпоративной сети или VPN.</div>
-        </td></tr>
-      </table>
-    </td></tr>
-  </table>
-</body>
-</html>`;
-
-    return { subject, text, html };
-};
 
 const cleanupOldRows = async (strapi: any) => {
     if (Date.now() - lastCleanupAt < 24 * 60 * 60 * 1000) return;
@@ -383,6 +332,9 @@ const cleanupOldRows = async (strapi: any) => {
         }),
         strapi.db.query(UID).deleteMany({
             where: { status: "failed", updatedAt: { $lt: failedCutoff } },
+        }),
+        strapi.db.query(UID).deleteMany({
+            where: { status: "skipped", updatedAt: { $lt: sentCutoff } },
         }),
     ]);
 };
@@ -410,56 +362,57 @@ export default factories.createCoreService(UID, ({ strapi }) => ({
                 where: { id: { $in: recipientIds }, blocked: false },
                 select: ["id", "username", "fullName", "email", "blocked"],
             });
+        // Шаблон меняет текст письма подписанту; без шаблона уходит стандартное.
+        const templates = await findEmailTemplates(strapi, "document_assigned");
+        const template = templates.find((item) => item.recipientRules?.pendingSigners);
         const batchKey = normalizeBatchKey(options.batchKey);
         const now = new Date();
-        const availableAt = batchKey
-            ? addMinutes(now, getBatchMaxWaitMinutes())
-            : addSeconds(now, getDigestWindowSeconds());
+        const delaySeconds = Math.max(
+            getDigestWindowSeconds(),
+            Number(template?.sendDelayMinutes || 0) * 60
+        );
+        const availableAt = addSeconds(
+            now,
+            batchKey
+                ? Math.max(delaySeconds, getBatchMaxWaitMinutes() * 60)
+                : delaySeconds
+        );
         const round = getActivationRound(document);
         const signedCount = getSignedCount(document);
         let queued = 0;
 
         for (const user of users) {
-            if (!user?.email) continue;
-            const dedupKey = `document_assigned:${document.id}:${user.id}:${round}:${signedCount}`;
-            try {
-                await strapi.db.query(UID).create({
-                    data: {
-                        dedupKey,
-                        recipientUserId: user.id,
-                        recipientEmail: String(user.email).trim().toLowerCase(),
-                        recipientName: user.fullName || user.username || user.email,
-                        documentNumericId: document.id,
-                        documentDocumentId: document.documentId || null,
-                        documentUid: document.uid || null,
-                        documentTitle: document.title || "Документ без названия",
-                        documentDeadlineAt: document.signingDeadlineAt || null,
-                        creatorName:
-                            document.creator?.fullName ||
-                            document.creator?.username ||
-                            document.creator?.email ||
-                            null,
-                        event: "document_assigned",
-                        cause: options.cause || "created",
-                        batchKey,
-                        batchOwnerUserId: batchKey
-                            ? Number(options.batchOwnerUserId) || null
-                            : null,
-                        batchClosed: !batchKey,
-                        status: "pending",
-                        availableAt,
-                        attempts: 0,
-                    },
-                });
-                queued++;
-            } catch (error) {
-                const existing = await strapi.db.query(UID).findOne({
-                    where: { dedupKey },
-                    select: ["id"],
-                });
-                if (!existing) throw error;
-            }
+            const recipient = toRecipient(user, "signer");
+            if (!recipient) continue;
+            const created = await createOutboxRow(strapi, {
+                ...toDocumentSnapshot(document),
+                dedupKey: `document_assigned:${document.id}:${user.id}:${round}:${signedCount}`,
+                recipientUserId: recipient.userId,
+                recipientEmail: recipient.email,
+                recipientName: recipient.name,
+                event: "document_assigned",
+                cause: options.cause || "created",
+                templateCode: template?.code || null,
+                context: { audience: "signer" },
+                batchKey,
+                batchOwnerUserId: batchKey
+                    ? Number(options.batchOwnerUserId) || null
+                    : null,
+                batchClosed: !batchKey,
+                availableAt,
+            });
+            if (created) queued++;
         }
+
+        // Остальные получатели из шаблонов: автор, администраторы и другие.
+        await this.enqueueDocumentEvent(document, "document_assigned", {
+            occurrence: `${round}:${signedCount}`,
+            templates: templates.map((item) => ({
+                ...item,
+                recipientRules: { ...item.recipientRules, pendingSigners: false },
+            })),
+            excludeEmails: users.map((user: any) => user.email),
+        });
 
         if (queued > 0) {
             const log = batchKey ? strapi.log.debug : strapi.log.info;
@@ -467,6 +420,139 @@ export default factories.createCoreService(UID, ({ strapi }) => ({
                 strapi.log,
                 `[email-outbox] queued=${queued} document=${document.id} cause=${options.cause || "created"}${batchKey ? ` batch=${batchKey}` : ""}`
             );
+        }
+        return { queued };
+    },
+
+    /**
+     * Письмо о событии документа по включённым email-шаблонам, а если их нет —
+     * стандартное (для напоминания, завершения и ошибки подписания).
+     */
+    async enqueueDocumentEvent(
+        document: any,
+        event: string,
+        options: {
+            /** Отличает повторные события одного документа друг от друга. */
+            occurrence?: string;
+            variables?: Record<string, string>;
+            signerId?: number | null;
+            templates?: any[];
+            excludeEmails?: string[];
+            immediate?: boolean;
+        } = {}
+    ) {
+        if (!document || !(await notificationsEnabled(strapi))) {
+            return { queued: 0, disabled: true };
+        }
+
+        const settings = await getPlatformSettings(strapi);
+        const templates =
+            options.templates || (await findEmailTemplates(strapi, event));
+        const letters =
+            templates.length > 0 || !DEFAULT_RECIPIENTS[event]
+                ? templates
+                : [{ code: null, recipientRules: DEFAULT_RECIPIENTS[event] }];
+
+        const excluded = new Set(
+            (options.excludeEmails || []).map((email) =>
+                String(email || "").trim().toLowerCase()
+            )
+        );
+        const now = new Date();
+        let queued = 0;
+
+        for (const letter of letters) {
+            const rules = { ...(letter.recipientRules || {}) };
+            // Напоминание по кнопке всегда уходит тем, от кого ждут подпись.
+            if (event === "manual_reminder") rules.pendingSigners = true;
+            if (event === "document_completed" && settings?.notifyAuthorOnComplete === false) {
+                rules.author = false;
+            }
+            if (event === "signature_error" && settings?.notifyAdminOnErrors === false) {
+                rules.admins = false;
+            }
+
+            const recipients = await resolveRecipients(
+                strapi,
+                document,
+                rules,
+                options.signerId || null
+            );
+            const delaySeconds = Math.max(
+                options.immediate ? 0 : getDigestWindowSeconds(),
+                Number(letter.sendDelayMinutes || 0) * 60
+            );
+            for (const recipient of recipients) {
+                if (excluded.has(recipient.email)) continue;
+                const created = await createOutboxRow(strapi, {
+                    ...toDocumentSnapshot(document),
+                    dedupKey: buildDedupKey(event, [
+                        document.id,
+                        letter.code,
+                        recipient.email,
+                        options.occurrence || "",
+                    ]),
+                    recipientUserId: recipient.userId,
+                    recipientEmail: recipient.email,
+                    recipientName: recipient.name,
+                    event,
+                    cause: "event",
+                    templateCode: letter.code,
+                    context: {
+                        audience: recipient.audience,
+                        variables: options.variables || {},
+                    },
+                    availableAt: addSeconds(now, delaySeconds),
+                });
+                if (created) queued++;
+            }
+        }
+
+        if (queued > 0) {
+            strapi.log.info(
+                `[email-outbox] queued=${queued} document=${document.id} event=${event}`
+            );
+        }
+        return { queued };
+    },
+
+    /** Письма о просрочке: только если для события включён email-шаблон. */
+    async queueOverdueNotifications(referenceDate: Date = new Date()) {
+        if (!(await notificationsEnabled(strapi))) return { queued: 0, disabled: true };
+        const templates = await findEmailTemplates(strapi, "document_overdue");
+        if (templates.length === 0) return { queued: 0 };
+
+        // Только свежие просрочки: включение шаблона не должно разослать
+        // письма обо всех старых документах.
+        const documents = await strapi.db.query(DOCUMENT_UID).findMany({
+            where: {
+                status: { $in: ["pending", "in_progress"] },
+                archivedAt: { $null: true },
+                signingDeadlineAt: {
+                    $lt: referenceDate.toISOString(),
+                    $gte: addSeconds(referenceDate, -24 * 60 * 60),
+                },
+            },
+            populate: { creator: { select: USER_SELECT } },
+            limit: 1000,
+        });
+
+        let queued = 0;
+        for (const document of documents) {
+            const active = new Set(getActiveSignerIds(document));
+            if (active.size === 0) continue;
+            const result = await this.enqueueDocumentEvent(document, "document_overdue", {
+                occurrence: new Date(document.signingDeadlineAt).toISOString(),
+                variables: {
+                    signerName: document.signers
+                        .filter((signer: any) => active.has(Number(signer?.userId)))
+                        .map((signer: any) => signer.userName)
+                        .filter(Boolean)
+                        .join(", "),
+                },
+                templates,
+            });
+            queued += result.queued;
         }
         return { queued };
     },
@@ -650,18 +736,108 @@ export default factories.createCoreService(UID, ({ strapi }) => ({
             return { completed: 0 };
         }
 
+        const where = {
+            batchKey,
+            batchOwnerUserId: Number(ownerUserId),
+            status: "pending",
+        };
+        // Задержка из шаблона действует и для массового создания.
+        const templates = await findEmailTemplates(strapi, "document_assigned");
+        const delayed = templates.filter((item) => Number(item.sendDelayMinutes) > 0);
+        for (const template of delayed) {
+            await strapi.db.query(UID).updateMany({
+                where: { ...where, batchClosed: false, templateCode: template.code },
+                data: {
+                    batchClosed: true,
+                    availableAt: addMinutes(
+                        new Date(),
+                        Number(template.sendDelayMinutes)
+                    ),
+                },
+            });
+        }
         const result = await strapi.db.query(UID).updateMany({
-            where: {
-                batchKey,
-                batchOwnerUserId: Number(ownerUserId),
-                status: "pending",
-            },
+            where: { ...where, batchClosed: false },
             data: {
                 batchClosed: true,
                 availableAt: addSeconds(new Date(), 5),
             },
         });
         return { completed: Number(result?.count || 0) };
+    },
+
+    /** Оставляет в письме только то, что ещё актуально на момент отправки. */
+    async dropOutdatedRows(rows: any[], templateMissing: boolean) {
+        const documentIds = Array.from(
+            new Set(rows.map((row) => Number(row.documentNumericId)))
+        );
+        const documents = await strapi.db.query(DOCUMENT_UID).findMany({
+            where: { id: { $in: documentIds } },
+            select: ["id", "status", "archivedAt", "signatureSequential", "signers"],
+        });
+        const documentById = new Map<number, any>(
+            documents.map((document: any) => [Number(document.id), document])
+        );
+        const [user] = await findUsers(
+            strapi,
+            [Number(rows[0].recipientUserId)].filter((id) => id > 0)
+        );
+        const recipientGone =
+            Number(rows[0].recipientUserId) > 0 && !toRecipient(user, "other");
+
+        const relevant = recipientGone
+            ? []
+            : uniqueNotificationRows(
+                  rows.filter(
+                      (row) =>
+                          isNotificationRelevant(
+                              row,
+                              documentById.get(Number(row.documentNumericId))
+                          ) &&
+                          (!templateMissing || hasDefaultText(row))
+                  )
+              );
+        const relevantIds = new Set(relevant.map((row) => row.id));
+        const outdatedIds = rows
+            .map((row) => row.id)
+            .filter((id) => !relevantIds.has(id));
+        if (outdatedIds.length > 0) {
+            await strapi.db.query(UID).updateMany({
+                where: { id: { $in: outdatedIds } },
+                data: { status: "skipped", lockToken: null, lockedAt: null },
+            });
+            strapi.log.info(
+                `[email-outbox] skipped=${outdatedIds.length} event=${rows[0].event} recipient=${rows[0].recipientUserId}`
+            );
+        }
+        return relevant;
+    },
+
+    async scheduleRepeats(rows: any[], template: any) {
+        for (const row of rows) {
+            const repeat = Number(row.context?.repeat || 0);
+            if (!shouldRepeat(template, row.event, repeat)) continue;
+            const { id, createdAt, updatedAt, ...rest } = row;
+            await createOutboxRow(strapi, {
+                ...rest,
+                dedupKey: buildDedupKey(row.event, [row.dedupKey, "repeat"]),
+                documentId: undefined,
+                context: { ...row.context, repeat: repeat + 1 },
+                status: "pending",
+                batchKey: null,
+                batchOwnerUserId: null,
+                batchClosed: true,
+                availableAt: addMinutes(
+                    new Date(),
+                    Number(template.repeatEveryHours) * 60
+                ),
+                attempts: 0,
+                lockToken: null,
+                lockedAt: null,
+                sentAt: null,
+                lastError: null,
+            });
+        }
     },
 
     async processPending() {
@@ -690,42 +866,44 @@ export default factories.createCoreService(UID, ({ strapi }) => ({
 
             const dueRows = await strapi.db.query(UID).findMany({
                 where: { status: "pending", availableAt: { $lte: nowIso } },
-                select: ["recipientUserId", "event"],
+                select: ["recipientEmail", "event", "templateCode"],
                 orderBy: { availableAt: "asc" },
                 limit: 1000,
             });
             const groups = Array.from(
-                new Map(
-                    dueRows
-                        .map((row: any) => ({
-                            recipientUserId: Number(row.recipientUserId),
-                            event: row.event || "document_assigned",
-                        }))
-                        .filter(
-                            (group: any) =>
-                                Number.isFinite(group.recipientUserId) &&
-                                group.recipientUserId > 0
-                        )
-                        .map((group: any) => [
-                            `${group.recipientUserId}:${group.event}`,
-                            group,
-                        ])
+                new Map<string, any>(
+                    dueRows.map((row: any) => [
+                        JSON.stringify([row.recipientEmail, row.event, row.templateCode]),
+                        row,
+                    ])
                 ).values()
-            ) as Array<{ recipientUserId: number; event: string }>;
+            );
 
-            for (const { recipientUserId, event } of groups) {
+            for (const { recipientEmail, event, templateCode } of groups) {
                 const pendingRows = await strapi.db.query(UID).findMany({
-                    where: { status: "pending", recipientUserId, event },
+                    where: {
+                        status: "pending",
+                        recipientEmail,
+                        event,
+                        templateCode: templateCode ?? { $null: true },
+                    },
                     orderBy: { createdAt: "asc" },
                     limit: 1000,
                 });
                 if (pendingRows.length === 0) continue;
 
-                const hasDebouncingRows = pendingRows.some(
-                    (row: any) =>
-                        new Date(row.availableAt).getTime() > now.getTime() &&
+                // Ждём только соседние события. Повтор через сутки или письмо с
+                // задержкой не должны удерживать уже готовые.
+                const debounceUntil = now.getTime() + getDigestWindowSeconds() * 1000;
+                const hasDebouncingRows = pendingRows.some((row: any) => {
+                    const availableAt = new Date(row.availableAt).getTime();
+                    return (
+                        availableAt > now.getTime() &&
+                        availableAt <= debounceUntil &&
+                        !row.context?.repeat &&
                         (!row.batchKey || row.batchClosed)
-                );
+                    );
+                });
                 if (hasDebouncingRows) continue;
 
                 // Незакрытые массовые операции другого автора не должны
@@ -745,23 +923,32 @@ export default factories.createCoreService(UID, ({ strapi }) => ({
                 });
                 if (Number(lockResult?.count || 0) === 0) continue;
 
-                const lockedRows = await strapi.db.query(UID).findMany({
+                const claimedRows = await strapi.db.query(UID).findMany({
                     where: { status: "processing", lockToken },
                     orderBy: { createdAt: "asc" },
                     limit: 1000,
                 });
-                if (lockedRows.length === 0) continue;
+                if (claimedRows.length === 0) continue;
+                let lockedRows = claimedRows;
+                const recipientUserId = Number(claimedRows[0].recipientUserId);
 
                 try {
                     const emailService = strapi.plugin("email")?.service("email");
                     if (!emailService) throw new Error("Email service is not configured");
-                    const message =
-                        event === "unsigned_reminder"
-                            ? buildUnsignedReminderEmail(lockedRows)
-                            : buildDigestEmail(lockedRows);
+                    const template = templateCode
+                        ? await strapi.db.query(TEMPLATE_UID).findOne({
+                              where: { code: templateCode, channel: "email", enabled: true },
+                          })
+                        : null;
+                    lockedRows = await this.dropOutdatedRows(
+                        claimedRows,
+                        Boolean(templateCode && !template)
+                    );
+                    if (lockedRows.length === 0) continue;
+
                     await emailService.send({
-                        to: lockedRows[0].recipientEmail,
-                        ...message,
+                        to: recipientEmail,
+                        ...buildMessage(event, lockedRows, template),
                     });
                     await strapi.db.query(UID).updateMany({
                         where: { lockToken },
@@ -774,6 +961,7 @@ export default factories.createCoreService(UID, ({ strapi }) => ({
                         },
                     });
                     processed += lockedRows.length;
+                    if (template) await this.scheduleRepeats(lockedRows, template);
                     strapi.log.info(
                         `[email-outbox] sent event=${event} recipient=${recipientUserId} documents=${lockedRows.length}`
                     );

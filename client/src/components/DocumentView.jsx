@@ -6,6 +6,7 @@ import {
     updateDocument,
     uploadFile,
     getDocumentFileUrl,
+    getSigningSettings,
     presignDocumentFile,
 } from "../api/documents";
 import { getCurrentUser, isAdminUser } from "../api/auth";
@@ -29,6 +30,7 @@ import {
 } from "lucide-react";
 import DocumentSignatureApp from "./DocumentSignatureApp";
 import ConfirmModal from "./ConfirmModal";
+import { getPdfFileProblem } from "../lib/pdfFile";
 import { useToast } from "./Toast";
 
 export default function DocumentView() {
@@ -441,6 +443,12 @@ export default function DocumentView() {
         }
         setActionLoading(true);
         try {
+            const { maxFileSizeMb } = await getSigningSettings();
+            const problem = await getPdfFileProblem(resendFile, maxFileSizeMb);
+            if (problem) {
+                toast.error(`Файл не подходит: ${problem}`, 10000);
+                return;
+            }
             const uploadedOriginal = await uploadFile(resendFile);
             const url = URL.createObjectURL(resendFile);
             setResendOriginalUpload(uploadedOriginal);
@@ -629,6 +637,7 @@ export default function DocumentView() {
                 isSigningDocument={true}
                 signatureType={documentData.signatureType}
                 signatureIndex={signedCount}
+                stampSource={documentData}
             />
         );
     }
@@ -642,6 +651,7 @@ export default function DocumentView() {
                 isSigningDocument={true}
                 signatureType={documentData.signatureType}
                 signatureIndex={0}
+                stampSource={documentData}
             />
         );
     }

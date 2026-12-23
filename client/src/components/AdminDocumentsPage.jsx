@@ -257,11 +257,15 @@ export default function AdminDocumentsPage() {
             }
 
             if (actionModal.type === "reminder") {
-                await requestAdminDocumentReminder(documentId, {
+                const emailsQueued = await requestAdminDocumentReminder(documentId, {
                     signerId: actionForm.signerId || null,
                     reason: actionForm.reason,
                 });
-                toast.success("Напоминание зафиксировано");
+                toast.success(
+                    emailsQueued === null
+                        ? "Напоминание записано в историю документа"
+                        : `Напоминание отправляется, писем: ${emailsQueued}`
+                );
             }
 
             closeActionModal();
@@ -289,7 +293,7 @@ export default function AdminDocumentsPage() {
         cancel: "Отменить",
         reassign: "Переназначить",
         deadline: "Сохранить срок",
-        reminder: "Зафиксировать",
+        reminder: "Отправить письмо",
     }[actionModal?.type];
 
     return (
@@ -718,7 +722,7 @@ export default function AdminDocumentsPage() {
                                             updateActionForm("signerId", event.target.value)
                                         }
                                         className='w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent'>
-                                        <option value=''>Все ожидающие подписанты</option>
+                                        <option value=''>Все, чья сейчас очередь подписать</option>
                                         {getPendingSigners(actionModal.doc).map((signer) => (
                                             <option key={signer.userId} value={signer.userId}>
                                                 {signer.userName || signer.userEmail}

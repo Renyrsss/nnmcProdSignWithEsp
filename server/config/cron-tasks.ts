@@ -23,4 +23,14 @@ export default {
             rule: "0 * * * * *",
         },
     },
+    queueOverdueDocumentNotifications: {
+        task: async ({ strapi }: { strapi: any }) => {
+            await strapi
+                .service("api::email-notification.email-notification")
+                .queueOverdueNotifications();
+        },
+        options: {
+            rule: "30 */5 * * * *",
+        },
+    },
 };

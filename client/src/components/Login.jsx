@@ -20,8 +20,27 @@ import {
 } from "../config/organizations";
 import AuthShell from "./AuthShell";
 
-const getErrorMessage = (error) =>
-    error?.message || "Не удалось войти. Проверьте логин и пароль.";
+// Сервер входа (Strapi) и браузер отвечают по-английски.
+const ERROR_MESSAGES = [
+    [/invalid identifier or password/i, "Неверный логин или пароль"],
+    [/blocked/i, "Учётная запись заблокирована. Обратитесь к администратору."],
+    [/not confirmed/i, "Email не подтверждён. Обратитесь к администратору."],
+    [
+        /too many requests/i,
+        "Слишком много попыток входа. Подождите несколько минут и попробуйте снова.",
+    ],
+    [
+        /network error|timeout|failed to fetch/i,
+        "Нет связи с сервером. Проверьте подключение к корпоративной сети или VPN.",
+    ],
+];
+
+const getErrorMessage = (error) => {
+    const message = error?.message || "";
+    if (/[а-яё]/i.test(message)) return message;
+    const known = ERROR_MESSAGES.find(([pattern]) => pattern.test(message));
+    return known?.[1] || "Не удалось войти. Попробуйте ещё раз позже.";
+};
 
 export default function Login() {
     const navigate = useNavigate();

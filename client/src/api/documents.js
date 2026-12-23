@@ -7,7 +7,9 @@ const toDocumentApiError = (error, fallbackMessage) => {
     const message =
         responseError?.message ||
         error?.response?.data?.message ||
-        error?.message ||
+        (error?.request && !error?.response
+            ? "Нет связи с сервером. Проверьте сеть и повторите."
+            : error?.message) ||
         fallbackMessage;
     const normalizedError = new Error(message || fallbackMessage);
     normalizedError.name = responseError?.name || error?.name || "DocumentApiError";
@@ -88,6 +90,29 @@ export const getDocument = async (id) => {
         return response.data.data;
     } catch (error) {
         throw toDocumentApiError(error, "Не удалось загрузить документ");
+    }
+};
+
+const DEFAULT_SIGNING_SETTINGS = {
+    maxFileSizeMb: null,
+    signatureModes: { eds: true, simple: true },
+    qrTemplate: "",
+    stampTemplate: "",
+};
+
+// Лимит файла, способы подписи и шаблоны штампа из настроек платформы.
+export const getSigningSettings = async () => {
+    try {
+        const response = await axios.get(
+            `${getApiRoot()}/documents/signing-settings`,
+            { headers: { Authorization: `Bearer ${getToken()}` } }
+        );
+        return { ...DEFAULT_SIGNING_SETTINGS, ...response.data.data };
+    } catch (error) {
+        // Интерфейс общий для организаций: сервер одной из них может быть ещё
+        // без этого маршрута.
+        if (error.response?.status === 404) return DEFAULT_SIGNING_SETTINGS;
+        throw toDocumentApiError(error, "Не удалось загрузить настройки подписания");
     }
 };
 
@@ -193,7 +218,7 @@ export const uploadFile = async (file) => {
         });
         return response.data[0];
     } catch (error) {
-        throw error.response?.data?.error || error;
+        throw toDocumentApiError(error, "Не удалось загрузить файл");
     }
 };
 

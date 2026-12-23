@@ -52,6 +52,7 @@ const AUTHENTICATED_APP_ACTIONS = [
     "api::document.document.validateCreate",
     "api::document.document.findMine",
     "api::document.document.countMyPending",
+    "api::document.document.getSigningSettings",
     "api::document.document.getFileUrl",
     "api::document.document.presignUrl",
     "api::document.document.reportSignatureError",
@@ -219,6 +220,29 @@ const ensureAppAdminRole = async (strapi: any) => {
     }
 };
 
+/**
+ * Дата смены пароля нужна для срока его действия. Подписка на уровне БД
+ * охватывает все пути: профиль, сброс по ссылке, администратора и панель Strapi.
+ */
+const trackPasswordChanges = async (strapi: any) => {
+    const stamp = (event: any) => {
+        if (event.params?.data?.password) {
+            event.params.data.passwordChangedAt = new Date().toISOString();
+        }
+    };
+    strapi.db.lifecycles.subscribe({
+        models: ["plugin::users-permissions.user"],
+        beforeCreate: stamp,
+        beforeUpdate: stamp,
+    });
+
+    // У прежних учётных записей даты нет: отсчитываем срок с этого запуска.
+    await strapi.db.query("plugin::users-permissions.user").updateMany({
+        where: { passwordChangedAt: { $null: true } },
+        data: { passwordChangedAt: new Date().toISOString() },
+    });
+};
+
 export default {
     /**
      * An asynchronous register function that runs before
@@ -235,6 +259,12 @@ export default {
             await revokeUnsafePermissions(strapi);
         } catch (e) {
             strapi.log.error(`[security] не удалось отозвать права: ${e}`);
+        }
+
+        try {
+            await trackPasswordChanges(strapi);
+        } catch (e) {
+            strapi.log.error(`[security] срок пароля не отслеживается: ${e}`);
         }
 
         try {

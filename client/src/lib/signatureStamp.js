@@ -2,6 +2,7 @@
 import { PDFDocument, rgb } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import QRCode from "qrcode";
+import { formatStampDate, renderQrText, renderStampLines } from "./stampTemplate";
 
 let fontsPromise = null;
 
@@ -33,15 +34,48 @@ export const formatShortName = (fullName) => {
         : `${last} ${first.charAt(0)}.`;
 };
 
+const MIN_STAMP_FONT_SIZE = 3;
+
+/** Подбирает кегль, при котором строка помещается; длинную строку обрезает. */
+const fitText = (text, font, size, maxWidth) => {
+    let fitted = size;
+    while (
+        fitted > MIN_STAMP_FONT_SIZE &&
+        font.widthOfTextAtSize(text, fitted) > maxWidth
+    ) {
+        fitted -= 0.5;
+    }
+    let value = text;
+    while (
+        value.length > 1 &&
+        font.widthOfTextAtSize(value, fitted) > maxWidth
+    ) {
+        value = `${value.slice(0, -2)}…`;
+    }
+    return { text: value, size: fitted };
+};
+
+/**
+ * Ставит штамп и возвращает новый PDF.
+ *
+ * Файл с защитой от изменений возвращается без штампа, как есть: юридическую
+ * силу несёт подпись CMS, а не картинка.
+ *
+ * @param stamp название и номер документа и шаблоны из настроек:
+ *   { title, uid, qrTemplate, stampTemplate }
+ */
 export const createStampedPdf = async ({
     originalBytes,
-    signature,
     certData,
     signatureIndex,
     userDisplayName,
     fonts,
+    stamp = {},
 }) => {
-    const pdfDoc = await PDFDocument.load(originalBytes);
+    const pdfDoc = await PDFDocument.load(originalBytes, {
+        ignoreEncryption: true,
+    });
+    if (pdfDoc.isEncrypted) return originalBytes;
     pdfDoc.registerFontkit(fontkit);
     // subset: вшиваем только использованные буквы. Целиком шрифты добавляли бы
     // ~150 КБ к файлу за каждую подпись.
@@ -52,15 +86,23 @@ export const createStampedPdf = async ({
     const lastPage = pages[pages.length - 1];
     const { width } = lastPage.getSize();
 
+    const signedAt = certData.timestamp || new Date().toISOString();
+    // ФИО из сертификата ЭЦП (или имя из базы, если в сертификате его нет)
+    const signerName = certData.name || userDisplayName || "";
+    const variables = {
+        title: stamp.title || "",
+        uid: stamp.uid || "",
+        iin: certData.iin || "",
+    };
+
     const qrDataUrl = await QRCode.toDataURL(
-        JSON.stringify({
-            name: certData.name,
-            fullName: userDisplayName,
-            iin: certData.iin,
-            date: certData.timestamp,
-            hash: signature.substring(0, 32),
-        }),
-        { width: 60, margin: 1 }
+        renderQrText(stamp.qrTemplate, {
+            ...variables,
+            signerName,
+            signedAt: new Date(signedAt).toLocaleString("ru-RU"),
+        }) || " ",
+        // Целое число точек на модуль: при сжатии до 60 px мелкий QR не читался.
+        { scale: 4, margin: 1, errorCorrectionLevel: "L" }
     );
     const qrImage = await pdfDoc.embedPng(qrDataUrl);
 
@@ -95,7 +137,8 @@ export const createStampedPdf = async ({
         height: qrSize,
     });
 
-    const drawCentered = (text, offsetY, size, textFont, color) => {
+    const drawCentered = (value, offsetY, maxSize, textFont, color) => {
+        const { text, size } = fitText(value, textFont, maxSize, stampSize - 6);
         lastPage.drawText(text, {
             x: x + stampSize / 2 - textFont.widthOfTextAtSize(text, size) / 2,
             y: y + offsetY,
@@ -105,23 +148,22 @@ export const createStampedPdf = async ({
         });
     };
 
-    // ФИО из сертификата ЭЦП (или имя из базы, если в сертификате его нет)
-    const gray = rgb(0.3, 0.3, 0.3);
-    drawCentered(
-        formatShortName(certData.name || userDisplayName),
-        32,
-        6,
-        fontBold,
-        rgb(0.1, 0.1, 0.1)
-    );
-    if (certData.iin) drawCentered(`ИИН: ${certData.iin}`, 22, 5, font, gray);
-
-    const now = new Date();
-    const dateStr = [now.getDate(), now.getMonth() + 1]
-        .map((part) => String(part).padStart(2, "0"))
-        .concat(now.getFullYear())
-        .join(".");
-    drawCentered(dateStr, 13, 5, font, gray);
+    const lines = renderStampLines(stamp.stampTemplate, {
+        ...variables,
+        signerName: formatShortName(signerName),
+        signedAt: formatStampDate(signedAt),
+    });
+    // Между QR и подвалом 20 пунктов: чем больше строк, тем они плотнее.
+    const lineStep = Math.min(10, 20 / Math.max(1, lines.length - 1));
+    lines.forEach((line, index) => {
+        drawCentered(
+            line,
+            33 - index * lineStep,
+            Math.min(index === 0 ? 6 : 5, lineStep),
+            index === 0 ? fontBold : font,
+            index === 0 ? rgb(0.1, 0.1, 0.1) : rgb(0.3, 0.3, 0.3)
+        );
+    });
     drawCentered("ЭЦП подтверждена", 4, 4, font, rgb(0, 0.5, 0));
 
     return pdfDoc.save();

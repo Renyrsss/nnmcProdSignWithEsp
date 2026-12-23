@@ -26,9 +26,6 @@ export const signInPortions = async (items, { onPortion, onSigned }) => {
             const signature = signatures[index];
             const { name, iin } = parseCertFromSignature(signature);
             onSigned(item, {
-                // Для штампа нужен только префикс: сама подпись содержит
-                // документ целиком, держать её строкой для пачки дорого.
-                hash: signature.substring(0, 32),
                 cmsBlob: cmsToBlob(signature),
                 certData: { name, iin, timestamp: new Date().toISOString() },
             });

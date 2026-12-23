@@ -1,9 +1,11 @@
 import React, { useState, useCallback, useRef } from "react";
 import { Shield, CheckCircle, Download, Loader2 } from "lucide-react";
 import { getCurrentUser } from "../api/auth";
+import { getSigningSettings } from "../api/documents";
 import { cmsToBlob, parseCertFromSignature } from "../lib/cms";
 import { NCA_LAYER_URL, bytesToBase64 } from "../lib/ncalayer";
 import { createStampedPdf, loadStampFonts } from "../lib/signatureStamp";
+import { resolveStampTemplates } from "../lib/stampTemplate";
 
 // Получаем ФИО из localStorage
 const getUserFullName = () => {
@@ -20,6 +22,8 @@ export default function EdsSignature({
     isSigningDocument = false,
     signatureIndex = 0,
     userFullName = null,
+    // Что вписать в штамп: { title, uid, documentType }
+    stampSource = null,
 }) {
     const [status, setStatus] = useState("idle");
     const [message, setMessage] = useState("");
@@ -29,7 +33,8 @@ export default function EdsSignature({
     const [cmsBlob, setCmsBlob] = useState(null);
     const [pdfData, setPdfData] = useState(null);
     const [fonts, setFonts] = useState(null);
-    const fontsLoaded = Boolean(fonts);
+    const [settings, setSettings] = useState(null);
+    const fontsLoaded = Boolean(fonts && settings);
     const wsRef = useRef(null);
 
     const displayFullName = userFullName || getUserFullName();
@@ -51,15 +56,18 @@ export default function EdsSignature({
         setPdfData(null);
     }, []);
 
-    // Загружаем шрифты при монтировании
+    // Шрифты и шаблоны штампа загружаем при открытии
     React.useEffect(() => {
-        loadStampFonts()
-            .then(setFonts)
+        Promise.all([loadStampFonts(), getSigningSettings()])
+            .then(([loadedFonts, loadedSettings]) => {
+                setFonts(loadedFonts);
+                setSettings(loadedSettings);
+            })
             .catch((error) => {
-                console.error("Ошибка загрузки шрифтов:", error);
+                console.error("Ошибка подготовки штампа:", error);
                 setStatus("error");
                 setMessage(
-                    "Не удалось загрузить шрифты для штампа. Обновите страницу."
+                    "Не удалось подготовить штамп подписи. Обновите страницу."
                 );
             });
     }, []);
@@ -120,7 +128,7 @@ export default function EdsSignature({
         }
 
         if (!fontsLoaded) {
-            setMessage("Шрифты ещё загружаются, подождите...");
+            setMessage("Штамп ещё готовится, подождите...");
             return;
         }
 
@@ -171,7 +179,6 @@ export default function EdsSignature({
                                 setMessage("Создание PDF с QR-кодом...");
                                 const pdfWithQR = await createStampedPdf({
                                     originalBytes: pdfData.arrayBuffer,
-                                    signature,
                                     certData: {
                                         ...certData,
                                         name: parsed.name,
@@ -179,18 +186,27 @@ export default function EdsSignature({
                                     signatureIndex,
                                     userDisplayName: displayFullName,
                                     fonts,
+                                    stamp: {
+                                        title: stampSource?.title,
+                                        uid: stampSource?.uid,
+                                        ...resolveStampTemplates(
+                                            settings,
+                                            stampSource?.documentType
+                                        ),
+                                    },
                                 });
                                 setSignedPdfBytes(pdfWithQR);
                                 setStatus("signed");
-                                setMessage("Документ успешно подписан!");
+                                setMessage(
+                                    pdfWithQR === pdfData.arrayBuffer
+                                        ? "Документ подписан. Файл защищён от изменений, поэтому штамп на него не поставлен."
+                                        : "Документ успешно подписан!"
+                                );
                             } catch (e) {
                                 console.error("Ошибка PDF", e);
-                                setSignedPdfBytes(
-                                    new Uint8Array(pdfData.arrayBuffer)
-                                );
-                                setStatus("signed");
+                                setStatus("error");
                                 setMessage(
-                                    "Документ подписан (без визуального штампа)"
+                                    "Не удалось поставить штамп: файл PDF повреждён. Загрузите исправный файл."
                                 );
                             }
                         } else if (response.code === "500") {
@@ -258,6 +274,8 @@ export default function EdsSignature({
         displayFullName,
         fontsLoaded,
         fonts,
+        settings,
+        stampSource,
         onSignatureError,
     ]);
 
@@ -334,10 +352,10 @@ export default function EdsSignature({
             )}
 
             {/* Индикатор загрузки шрифтов */}
-            {!fontsLoaded && (
+            {!fontsLoaded && status !== "error" && (
                 <div className='mb-4 p-3 bg-blue-50 rounded-lg flex items-center gap-2'>
                     <Loader2 className='w-4 h-4 animate-spin text-blue-600' />
-                    <p className='text-sm text-blue-800'>Загрузка шрифтов...</p>
+                    <p className='text-sm text-blue-800'>Подготовка штампа...</p>
                 </div>
             )}
 

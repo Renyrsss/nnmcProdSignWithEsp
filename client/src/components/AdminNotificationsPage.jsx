@@ -36,6 +36,16 @@ const CHANNEL_LABELS = {
     sms: "SMS",
 };
 
+// Доставка есть только у email: SMS-шлюза и центра уведомлений в приложении нет.
+const DELIVERED_CHANNEL = "email";
+
+// Повторять имеет смысл, пока документ ждёт подписи.
+const REPEATABLE_EVENTS = [
+    "document_assigned",
+    "manual_reminder",
+    "document_overdue",
+];
+
 const CHANNEL_ICONS = {
     internal: Monitor,
     email: Mail,
@@ -54,7 +64,7 @@ const DEFAULT_FORM = {
     code: "",
     name: "",
     event: "document_assigned",
-    channel: "internal",
+    channel: "email",
     enabled: true,
     subject: "",
     body: "",
@@ -169,6 +179,8 @@ export default function AdminNotificationsPage() {
         });
     }, [filters, templates]);
 
+    const canRepeat = REPEATABLE_EVENTS.includes(form.event);
+
     const openCreate = () => {
         setForm(DEFAULT_FORM);
         setModal({ mode: "create" });
@@ -253,7 +265,7 @@ export default function AdminNotificationsPage() {
                                 Уведомления
                             </h2>
                             <p className='text-sm text-gray-500'>
-                                Шаблоны, получатели и расписание отправки
+                                Тексты, получатели и расписание писем
                             </p>
                         </div>
                     </div>
@@ -264,6 +276,13 @@ export default function AdminNotificationsPage() {
                         <Plus className='h-4 w-4' />
                         Создать шаблон
                     </button>
+                </div>
+
+                <div className='mb-6 rounded-lg border border-indigo-100 bg-indigo-50 px-4 py-3 text-sm leading-6 text-indigo-900'>
+                    Отправляются только шаблоны с каналом Email. Без шаблона
+                    стандартным текстом уходят письма о назначении на подпись, о
+                    завершении, об ошибке подписания и напоминания. По остальным
+                    событиям письмо уходит, только если для них включён шаблон.
                 </div>
 
                 <div className='grid grid-cols-1 gap-4 md:grid-cols-4'>
@@ -388,6 +407,14 @@ export default function AdminNotificationsPage() {
                                                                     Отключен
                                                                 </span>
                                                             )}
+                                                            {template.channel !==
+                                                                DELIVERED_CHANNEL && (
+                                                                <span className='rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800'>
+                                                                    Не отправляется:
+                                                                    канал не
+                                                                    подключён
+                                                                </span>
+                                                            )}
                                                             {template.isSystem && (
                                                                 <span className='rounded-full bg-blue-100 px-2 py-0.5 text-xs font-medium text-blue-700'>
                                                                     Системный
@@ -477,6 +504,7 @@ export default function AdminNotificationsPage() {
                                 </h3>
                                 <p className='mt-1 text-sm text-gray-500'>
                                     Переменные: {"{{title}}"}, {"{{uid}}"},{" "}
+                                    {"{{author}}"}, {"{{recipientName}}"},{" "}
                                     {"{{signerName}}"}, {"{{deadline}}"},{" "}
                                     {"{{reason}}"}, {"{{errorMessage}}"}
                                 </p>
@@ -547,8 +575,15 @@ export default function AdminNotificationsPage() {
                                         className='w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-transparent focus:ring-2 focus:ring-indigo-500'>
                                         {Object.entries(CHANNEL_LABELS).map(
                                             ([value, label]) => (
-                                                <option key={value} value={value}>
-                                                    {label}
+                                                <option
+                                                    key={value}
+                                                    value={value}
+                                                    disabled={
+                                                        value !== DELIVERED_CHANNEL
+                                                    }>
+                                                    {value === DELIVERED_CHANNEL
+                                                        ? label
+                                                        : `${label} — не подключён`}
                                                 </option>
                                             )
                                         )}
@@ -672,13 +707,14 @@ export default function AdminNotificationsPage() {
                                         type='number'
                                         min='1'
                                         value={form.repeatEveryHours}
+                                        disabled={!canRepeat}
                                         onChange={(event) =>
                                             updateForm(
                                                 "repeatEveryHours",
                                                 event.target.value
                                             )
                                         }
-                                        className='w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-transparent focus:ring-2 focus:ring-indigo-500'
+                                        className='w-full rounded-lg border border-gray-300 px-3 py-2 text-sm disabled:bg-gray-100 focus:border-transparent focus:ring-2 focus:ring-indigo-500'
                                     />
                                 </div>
                                 <div>
@@ -689,12 +725,18 @@ export default function AdminNotificationsPage() {
                                         type='number'
                                         min='1'
                                         value={form.maxRepeats}
+                                        disabled={!canRepeat}
                                         onChange={(event) =>
                                             updateForm("maxRepeats", event.target.value)
                                         }
-                                        className='w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-transparent focus:ring-2 focus:ring-indigo-500'
+                                        className='w-full rounded-lg border border-gray-300 px-3 py-2 text-sm disabled:bg-gray-100 focus:border-transparent focus:ring-2 focus:ring-indigo-500'
                                     />
                                 </div>
+                                <p className='text-xs text-gray-500 md:col-span-3'>
+                                    {canRepeat
+                                        ? "Повторы прекращаются, как только документ подписан, отменён или отклонён. Без лимита письма идут до подписания."
+                                        : "Для этого события повторов нет."}
+                                </p>
                             </div>
                         </div>
 

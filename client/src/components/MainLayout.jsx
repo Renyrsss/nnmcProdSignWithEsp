@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Outlet, NavLink, useLocation } from "react-router-dom";
+import { Navigate, Outlet, NavLink, useLocation } from "react-router-dom";
 import {
     logoutCurrentUser,
     getCurrentUser,
@@ -338,6 +338,10 @@ export default function MainLayout() {
         );
     };
 
+    if (user?.passwordExpired && pathname !== "/profile") {
+        return <Navigate to='/profile' replace />;
+    }
+
     return (
         <div className='min-h-screen bg-slate-50 text-gray-900 lg:flex'>
             <aside className='hidden lg:sticky lg:top-0 lg:flex lg:h-screen lg:w-72 lg:shrink-0 lg:flex-col lg:border-r lg:border-gray-200 lg:bg-white'>
@@ -487,6 +491,14 @@ export default function MainLayout() {
                 </header>
 
                 <main className='min-w-0 flex-1 pb-24 lg:pb-0'>
+                    {user?.passwordExpired && (
+                        <div
+                            role='alert'
+                            className='mx-4 mt-4 lg:mx-10 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900'>
+                            Срок действия пароля истёк. Смените его ниже, и остальные
+                            разделы снова откроются.
+                        </div>
+                    )}
                     <Outlet />
                 </main>
 

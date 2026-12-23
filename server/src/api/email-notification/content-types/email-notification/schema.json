@@ -67,16 +67,34 @@
     },
     "event": {
       "type": "enumeration",
-      "enum": ["document_assigned", "unsigned_reminder"],
+      "enum": [
+        "document_assigned",
+        "unsigned_reminder",
+        "document_created",
+        "document_signed",
+        "document_completed",
+        "document_cancelled",
+        "document_overdue",
+        "signature_error",
+        "manual_reminder"
+      ],
       "default": "document_assigned",
       "required": true,
       "private": true
     },
     "cause": {
       "type": "enumeration",
-      "enum": ["created", "next_signer", "reassigned", "resent", "daily_reminder"],
+      "enum": ["created", "next_signer", "reassigned", "resent", "daily_reminder", "event"],
       "default": "created",
       "required": true,
+      "private": true
+    },
+    "templateCode": {
+      "type": "string",
+      "private": true
+    },
+    "context": {
+      "type": "json",
       "private": true
     },
     "batchKey": {
@@ -94,7 +112,7 @@
     },
     "status": {
       "type": "enumeration",
-      "enum": ["pending", "processing", "sent", "failed"],
+      "enum": ["pending", "processing", "sent", "failed", "skipped"],
       "default": "pending",
       "required": true,
       "private": true

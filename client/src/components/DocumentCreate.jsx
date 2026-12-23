@@ -5,6 +5,7 @@ import {
     createDocument,
     validateDocumentCreate,
     completeDocumentNotificationBatch,
+    getSigningSettings,
 } from "../api/documents";
 import { getDocumentTypes } from "../api/documentTypes";
 import { getDepartments } from "../api/departments";
@@ -27,11 +28,27 @@ import { useToast } from "./Toast";
 import DocumentSignatureApp from "./DocumentSignatureApp";
 import EdsSignature from "./EdsSignature";
 import BatchEdsSignature from "./BatchEdsSignature";
-import { isPdfFileName, withoutPdfExtension } from "../lib/pdfFile";
+import { getPdfFileProblem, withoutPdfExtension } from "../lib/pdfFile";
 
 const createNotificationBatchId = () => {
     if (window.crypto?.randomUUID) return window.crypto.randomUUID();
     return `batch_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+};
+
+// Номер документа нужен до его создания: автор ставит штамп раньше. Номер
+// привязан к файлу, поэтому повтор отправки не создаёт второй документ.
+const documentUids = new WeakMap();
+const getDocumentUid = (file) => {
+    if (!documentUids.has(file)) {
+        const bytes = window.crypto.getRandomValues(new Uint8Array(5));
+        documentUids.set(
+            file,
+            Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0"))
+                .join("")
+                .toUpperCase()
+        );
+    }
+    return documentUids.get(file);
 };
 
 export default function DocumentCreate() {
@@ -51,6 +68,8 @@ export default function DocumentCreate() {
     const [signerSearchQuery, setSignerSearchQuery] = useState("");
     const [subdivisions, setSubdivisions] = useState([]);
     const [subdivisionId, setSubdivisionId] = useState("");
+    const [signingSettings, setSigningSettings] = useState(null);
+    const [checkingFiles, setCheckingFiles] = useState(false);
 
     const currentUser = getCurrentUser();
     const navigate = useNavigate();
@@ -60,16 +79,37 @@ export default function DocumentCreate() {
     const selectedDocumentType = documentTypes.find(
         (type) => String(type.id) === String(documentTypeId)
     );
+    const signatureModes = signingSettings?.signatureModes || {
+        eds: true,
+        simple: true,
+    };
     const simpleSignatureDisabled = Boolean(
-        isMultipleFiles || selectedDocumentType?.requiresEds
+        isMultipleFiles ||
+            selectedDocumentType?.requiresEds ||
+            !signatureModes.simple
     );
+    const signatureTypeAvailable =
+        signatureType === "eds"
+            ? signatureModes.eds
+            : signatureType === "simple" && !simpleSignatureDisabled;
+    const failedCount = signedFiles.filter((file) => file.error).length;
 
     useEffect(() => {
         loadUsers();
         loadDocumentTypes();
         loadDepartments();
         loadSubdivisions();
+        loadSigningSettings();
     }, []);
+
+    const loadSigningSettings = async () => {
+        try {
+            setSigningSettings(await getSigningSettings());
+        } catch (error) {
+            // Ограничения всё равно проверит сервер.
+            console.error("Ошибка загрузки настроек подписания:", error);
+        }
+    };
 
     const loadUsers = async () => {
         try {
@@ -122,6 +162,8 @@ export default function DocumentCreate() {
                         source.defaultSignatureSequential
                     ),
                     signingDeadlineDays: source.signingDeadlineDays || null,
+                    qrTemplate: source.qrTemplate || "",
+                    stampTemplate: source.stampTemplate || "",
                     mandatorySigners: Array.isArray(source.mandatorySigners)
                         ? source.mandatorySigners
                         : [],
@@ -182,30 +224,46 @@ export default function DocumentCreate() {
         }
     };
 
-    const handleFileUpload = (e) => {
-        const uploadedFiles = Array.from(e.target.files);
-        if (uploadedFiles.length === 0) return;
+    const handleFileUpload = async (event) => {
+        const selected = Array.from(event.target.files);
+        // Иначе повторный выбор того же файла не вызовет событие.
+        event.target.value = "";
+        if (selected.length === 0) return;
 
-        const pdfFiles = uploadedFiles.filter((f) =>
-            isPdfFileName(f.name)
-        );
+        setCheckingFiles(true);
+        try {
+            const accepted = [];
+            const rejected = [];
+            for (const file of selected) {
+                const problem = await getPdfFileProblem(
+                    file,
+                    signingSettings?.maxFileSizeMb
+                );
+                if (problem) rejected.push(`«${file.name}» — ${problem}`);
+                else accepted.push(file);
+            }
 
-        if (pdfFiles.length !== uploadedFiles.length) {
-            toast.warning(
-                "Некоторые файлы пропущены. Поддерживается только формат PDF."
-            );
+            if (rejected.length > 0) {
+                const rest = rejected.length - 3;
+                toast.error(
+                    `Не добавлено файлов: ${rejected.length}. ${rejected
+                        .slice(0, 3)
+                        .join("; ")}${rest > 0 ? `; и ещё ${rest}` : ""}`,
+                    10000
+                );
+            }
+            if (accepted.length === 0) return;
+
+            setFiles((current) => [...current, ...accepted]);
+            setTitles((current) => [
+                ...current,
+                ...accepted.map((file) => withoutPdfExtension(file.name)),
+            ]);
+            setSignedFiles([]);
+            toast.success(`Загружено файлов: ${accepted.length}`);
+        } finally {
+            setCheckingFiles(false);
         }
-
-        if (pdfFiles.length === 0) {
-            toast.error("Пожалуйста, загрузите документы в формате PDF");
-            return;
-        }
-
-        setFiles(pdfFiles);
-        setTitles(pdfFiles.map((f) => withoutPdfExtension(f.name)));
-        setSignedFiles([]);
-
-        toast.success(`Загружено файлов: ${pdfFiles.length}`);
     };
 
     const handleRemoveFile = (index) => {
@@ -366,12 +424,18 @@ export default function DocumentCreate() {
             let successCount = 0;
             let errorCount = 0;
             const failureMessages = [];
+            const failedIndexes = [];
 
             for (let i = 0; i < signedFiles.length; i++) {
                 const signedFile = signedFiles[i];
+                signedFile.error = null;
 
                 try {
-                    const uploadedFile = await uploadFile(signedFile.pdf);
+                    // Загруженное запоминаем: повтор не создаст дубли файлов.
+                    const uploads = (signedFile.uploads ??= {});
+                    const uploadedFile = (uploads.signed ??= await uploadFile(
+                        signedFile.pdf
+                    ));
 
                     // Заливаем чистый исходник отдельно, чтобы originalFile
                     // указывал на PDF без QR/штампа автора. Порядок signedFiles
@@ -380,10 +444,10 @@ export default function DocumentCreate() {
                     // Fallback на signedFile.pdf на случай рассинхрона массивов
                     // (например, ручная отладка) — лучше дублировать, чем потерять.
                     const originalSource = files[i] || signedFile.pdf;
-                    const uploadedOriginal =
+                    const uploadedOriginal = (uploads.original ??=
                         originalSource === signedFile.pdf
                             ? uploadedFile
-                            : await uploadFile(originalSource);
+                            : await uploadFile(originalSource));
 
                     let cmsFileUrl = null;
                     let cmsFileName = null;
@@ -399,13 +463,15 @@ export default function DocumentCreate() {
                                 type: "application/pkcs7-signature",
                             }
                         );
-                        const uploadedCmsFile = await uploadFile(cmsFileObj);
+                        const uploadedCmsFile = (uploads.cms ??=
+                            await uploadFile(cmsFileObj));
                         cmsFileUrl = uploadedCmsFile?.url || null;
                         cmsFileName =
                             uploadedCmsFile?.name || cmsFileNameGenerated;
                     }
 
                     const documentData = {
+                        ...(files[i] ? { uid: getDocumentUid(files[i]) } : {}),
                         title: signedFile.title,
                         originalFile: uploadedOriginal.id,
                         currentFile: uploadedFile.id,
@@ -435,9 +501,16 @@ export default function DocumentCreate() {
                         ],
                     };
 
-                    await createDocument(documentData, {
-                        notificationBatchId,
-                    });
+                    try {
+                        await createDocument(documentData, {
+                            notificationBatchId,
+                        });
+                    } catch (error) {
+                        // Прошлый запрос дошёл, потерялся только ответ.
+                        if (error.details?.code !== "DOCUMENT_ALREADY_CREATED") {
+                            throw error;
+                        }
+                    }
                     createdInBatch = true;
                     successCount++;
                 } catch (error) {
@@ -448,33 +521,30 @@ export default function DocumentCreate() {
                     failureMessages.push(
                         error?.message || "Неизвестная ошибка backend"
                     );
+                    failedIndexes.push(i);
+                    signedFile.error = error?.message || "Неизвестная ошибка";
                     errorCount++;
                 }
             }
 
             await closeNotificationBatch();
 
-            if (successCount === 0) {
-                toast.error(
-                    `Документ не создан: ${
-                        failureMessages[0] || "backend отклонил запрос"
-                    }`,
-                    10000
-                );
+            if (errorCount > 0) {
+                // Оставляем только несохранённые: они уже подписаны, и для
+                // повтора не нужны ни загрузка, ни пароль.
+                setSignedFiles(failedIndexes.map((i) => signedFiles[i]));
+                setFiles(failedIndexes.map((i) => files[i]));
+                setTitles(failedIndexes.map((i) => titles[i]));
+                const message =
+                    successCount === 0
+                        ? `Документ не создан: ${failureMessages[0]}`
+                        : `Создано: ${successCount}, не сохранено: ${errorCount}. Нажмите «Повторить», подписывать заново не нужно.`;
+                if (successCount === 0) toast.error(message, 10000);
+                else toast.warning(message, 10000);
                 return;
             }
 
-            if (errorCount === 0) {
-                toast.success(`Успешно создано документов: ${successCount}`);
-            } else {
-                toast.warning(
-                    `Создано: ${successCount}, ошибок: ${errorCount}. ${
-                        failureMessages[0] || ""
-                    }`,
-                    10000
-                );
-            }
-
+            toast.success(`Успешно создано документов: ${successCount}`);
             navigate("/documents");
         } catch (error) {
             console.error("Ошибка создания документов:", error);
@@ -578,11 +648,18 @@ export default function DocumentCreate() {
                                                 accept='.pdf'
                                                 multiple
                                                 onChange={handleFileUpload}
+                                                disabled={checkingFiles}
                                                 className='hidden'
                                             />
                                         </label>
                                         <p className='text-gray-500 mt-2'>
-                                            Поддерживается формат: PDF
+                                            {checkingFiles
+                                                ? "Проверяем файлы..."
+                                                : `Поддерживается формат: PDF${
+                                                      signingSettings?.maxFileSizeMb
+                                                          ? `, до ${signingSettings.maxFileSizeMb} МБ`
+                                                          : ""
+                                                  }`}
                                         </p>
                                     </div>
                                 ) : (
@@ -645,28 +722,8 @@ export default function DocumentCreate() {
                                                 type='file'
                                                 accept='.pdf'
                                                 multiple
-                                                onChange={(e) => {
-                                                    const newFiles = Array.from(
-                                                        e.target.files
-                                                    ).filter((f) =>
-                                                        isPdfFileName(f.name)
-                                                    );
-                                                    if (newFiles.length > 0) {
-                                                        setFiles([
-                                                            ...files,
-                                                            ...newFiles,
-                                                        ]);
-                                                        setTitles([
-                                                            ...titles,
-                                                            ...newFiles.map(
-                                                                (f) =>
-                                                                    withoutPdfExtension(
-                                                                        f.name
-                                                                    )
-                                                            ),
-                                                        ]);
-                                                    }
-                                                }}
+                                                onChange={handleFileUpload}
+                                                disabled={checkingFiles}
                                                 className='hidden'
                                             />
                                         </label>
@@ -771,9 +828,11 @@ export default function DocumentCreate() {
                                 </p>
                                 {simpleSignatureDisabled && (
                                     <p className='text-xs text-red-500 mt-3'>
-                                        {isMultipleFiles
-                                            ? "Недоступно для массового подписания"
-                                            : "Для этого вида документа требуется ЭЦП"}
+                                        {!signatureModes.simple
+                                            ? "Отключена администратором"
+                                            : isMultipleFiles
+                                              ? "Недоступно для массового подписания"
+                                              : "Для этого вида документа требуется ЭЦП"}
                                     </p>
                                 )}
                             </button>
@@ -781,7 +840,8 @@ export default function DocumentCreate() {
                             {/* ЭЦП */}
                             <button
                                 onClick={() => setSignatureType("eds")}
-                                className={`p-6 border-2 rounded-xl text-left transition-all ${
+                                disabled={!signatureModes.eds}
+                                className={`p-6 border-2 rounded-xl text-left transition-all disabled:cursor-not-allowed disabled:opacity-50 ${
                                     signatureType === "eds"
                                         ? "border-indigo-600 bg-indigo-50 ring-2 ring-indigo-600"
                                         : "border-gray-300 hover:border-indigo-400 hover:bg-gray-50"
@@ -794,10 +854,17 @@ export default function DocumentCreate() {
                                     Электронная цифровая подпись через NCALayer.
                                     Юридически значимая подпись.
                                 </p>
-                                {isMultipleFiles && (
-                                    <p className='text-xs text-green-600 mt-3'>
-                                        ✓ Рекомендуется для массового подписания
+                                {!signatureModes.eds ? (
+                                    <p className='text-xs text-orange-600 mt-3'>
+                                        Отключена администратором
                                     </p>
+                                ) : (
+                                    isMultipleFiles && (
+                                        <p className='text-xs text-green-600 mt-3'>
+                                            ✓ Рекомендуется для массового
+                                            подписания
+                                        </p>
+                                    )
                                 )}
                             </button>
                         </div>
@@ -810,9 +877,9 @@ export default function DocumentCreate() {
                             </button>
                             <button
                                 onClick={() => setStep(3)}
-                                disabled={!signatureType}
+                                disabled={!signatureTypeAvailable}
                                 className={`flex-1 py-3 px-6 rounded-lg font-semibold flex items-center justify-center gap-2 ${
-                                    !signatureType
+                                    !signatureTypeAvailable
                                         ? "bg-gray-300 text-gray-500 cursor-not-allowed"
                                         : "bg-indigo-600 hover:bg-indigo-700 text-white"
                                 }`}>
@@ -864,6 +931,8 @@ export default function DocumentCreate() {
                                 <BatchEdsSignature
                                     files={files}
                                     titles={titles}
+                                    documentType={selectedDocumentType}
+                                    getDocumentUid={getDocumentUid}
                                     onComplete={handleBatchSignatureComplete}
                                 />
                             ) : (
@@ -874,6 +943,11 @@ export default function DocumentCreate() {
                                     }
                                     isCreatingDocument={true}
                                     signatureIndex={0}
+                                    stampSource={{
+                                        title: titles[0],
+                                        uid: getDocumentUid(files[0]),
+                                        documentType: selectedDocumentType,
+                                    }}
                                 />
                             )}
 
@@ -926,6 +1000,30 @@ export default function DocumentCreate() {
                                 ))}
                             </div>
                         </div>
+
+                        {failedCount > 0 && (
+                            <div
+                                role='alert'
+                                className='mb-6 p-4 bg-red-50 border border-red-200 rounded-lg text-sm text-red-800'>
+                                <p className='font-semibold'>
+                                    Не сохранено документов: {failedCount}
+                                </p>
+                                <ul className='mt-2 space-y-1 max-h-48 overflow-y-auto'>
+                                    {signedFiles.map(
+                                        (file, index) =>
+                                            file.error && (
+                                                <li key={index}>
+                                                    {file.title} — {file.error}
+                                                </li>
+                                            )
+                                    )}
+                                </ul>
+                                <p className='mt-2'>
+                                    Подписи сохранены на этой странице. Нажмите
+                                    «Повторить»: пароль вводить не нужно.
+                                </p>
+                            </div>
+                        )}
 
                         <div className='mb-6 p-3 bg-indigo-50 rounded-lg flex items-center gap-2'>
                             {signatureType === "eds" ? (
@@ -1136,8 +1234,10 @@ export default function DocumentCreate() {
                                 ) : (
                                     <>
                                         <Save className='w-5 h-5' />
-                                        Создать и отправить (
-                                        {signedFiles.length} док.)
+                                        {failedCount > 0
+                                            ? "Повторить"
+                                            : "Создать и отправить"}{" "}
+                                        ({signedFiles.length} док.)
                                     </>
                                 )}
                             </button>

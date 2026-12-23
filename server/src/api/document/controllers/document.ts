@@ -16,6 +16,10 @@ import {
     isSameWorkflowState,
     isSignerTurn,
 } from "../../../utils/document-rules";
+import { createAuditLog } from "../../../utils/audit-log";
+import { isPasswordExpired } from "../../../utils/password-expiry";
+import { getPdfProblem } from "../../../utils/pdf";
+import { getActiveSignerIds } from "../../../utils/notification-rules";
 import { getRequestIp } from "../../../utils/request-ip";
 import { isActiveUserSession } from "../../../utils/session";
 
@@ -466,7 +470,8 @@ const findUploadedFile = (strapi: any, where: any) =>
 const requireOwnPdf = async (
     strapi: any,
     fileId: number,
-    documentId: number | null
+    documentId: number | null,
+    maxFileSizeMb: number | null = null
 ) => {
     const file = await findUploadedFile(strapi, { id: fileId });
     if (!file) throw new WorkflowError(400, "Загруженный файл не найден");
@@ -486,9 +491,11 @@ const requireOwnPdf = async (
     }
 
     const content = await readUploadedFile(strapi, file);
-    if (content.toString("latin1", 0, 4) !== "%PDF") {
-        throw new WorkflowError(400, "Файл документа не является PDF");
+    if (maxFileSizeMb && content.length > maxFileSizeMb * 1024 * 1024) {
+        throw new WorkflowError(400, `Файл больше ${maxFileSizeMb} МБ`);
     }
+    const problem = await getPdfProblem(content);
+    if (problem) throw new WorkflowError(400, problem);
     return content;
 };
 
@@ -548,7 +555,7 @@ const getDocumentPopulate = () =>
         archivedBy: {
             fields: ["id", "username", "fullName", "email"],
         },
-        documentType: { fields: ["id", "name"] },
+        documentType: { fields: ["id", "name", "qrTemplate", "stampTemplate"] },
         originalFile: {
             fields: ["id", "name", "hash", "ext", "mime", "size", "url"],
         },
@@ -759,50 +766,6 @@ const getAssignedUserIdsFromSigners = (signers: any[]) =>
         )
     );
 
-const createAuditLog = async (
-    strapi: any,
-    ctx: any,
-    event: string,
-    params: {
-        document?: any;
-        actor?: any;
-        targetUser?: any;
-        metadata?: Record<string, any>;
-    } = {}
-) => {
-    try {
-        const actor = params.actor || ctx.state.user || null;
-        const document = params.document || null;
-        const targetUser = params.targetUser || null;
-
-        await strapi.db.query("api::audit-log.audit-log").create({
-            data: {
-                event,
-                entityType: document ? "document" : "system",
-                entityId: document?.id || null,
-                entityUid: document?.uid || document?.documentId || null,
-                document: document?.id || null,
-                actor: actor?.id || null,
-                actorName: actor
-                    ? actor.fullName || actor.username || actor.email || String(actor.id)
-                    : null,
-                targetUser: targetUser?.id || null,
-                targetUserName: targetUser
-                    ? targetUser.fullName ||
-                      targetUser.username ||
-                      targetUser.email ||
-                      String(targetUser.id)
-                    : null,
-                ip: getRequestIp(ctx),
-                userAgent: String(ctx.request.headers["user-agent"] || ""),
-                metadata: params.metadata || {},
-            },
-        });
-    } catch (error) {
-        strapi.log.warn(`[audit-log] событие ${event} не записано: ${error}`);
-    }
-};
-
 const buildAdminAuditLogFilters = (query: any) => {
     const andFilters: any[] = [];
 
@@ -856,6 +819,14 @@ const getDateTime = (value: any) => {
     if (Number.isNaN(date.getTime())) return null;
     return date.getTime();
 };
+
+const NON_SIGNATURE_ENTRIES = new Set(["rejection", "recall", "resend"]);
+
+/** Только подписи: в истории лежат ещё отклонения, отзывы и повторы. */
+const getSignatureEntries = (document: any) =>
+    getSignatureHistory(document).filter(
+        (entry: any) => entry && !NON_SIGNATURE_ENTRIES.has(entry.type)
+    );
 
 const getSignatureHistory = (document: any) =>
     Array.isArray(document?.signatureHistory) ? document.signatureHistory : [];
@@ -1066,6 +1037,7 @@ const DEFAULT_PLATFORM_SETTINGS = {
         "Документ: {{title}}; ID: {{uid}}; Подписант: {{signerName}}; Дата: {{signedAt}}",
     stampTemplate: "{{signerName}}\n{{signedAt}}\nИИН: {{iin}}",
     maxFileSizeMb: 25,
+    // Подпись и штамп ставятся только на PDF, другие форматы не поддержаны.
     allowedFileExtensions: [".pdf"],
     documentRetentionDays: null,
     archiveRetentionDays: null,
@@ -1133,15 +1105,19 @@ const normalizeFileExtensions = (value: any) => {
     return extensions.length > 0 ? extensions : undefined;
 };
 
+/** Больше сервер не примет: ограничение разбора тела запроса. */
+const MAX_FILE_SIZE_LIMIT_MB = 200;
+
 const normalizeSignatureModes = (value: any) => {
     const source = value && typeof value === "object" ? value : {};
     const signatureModes = {
         eds: toBoolean(source.eds, true),
         simple: toBoolean(source.simple, true),
-        combined: toBoolean(source.combined, false),
+        // Комбинированной подписи в приложении нет.
+        combined: false,
     };
 
-    if (!signatureModes.eds && !signatureModes.simple && !signatureModes.combined) {
+    if (!signatureModes.eds && !signatureModes.simple) {
         return undefined;
     }
 
@@ -1154,11 +1130,11 @@ const toSafePlatformSettings = (settings: any = {}) => ({
     qrTemplate: settings.qrTemplate || DEFAULT_PLATFORM_SETTINGS.qrTemplate,
     stampTemplate:
         settings.stampTemplate || DEFAULT_PLATFORM_SETTINGS.stampTemplate,
-    maxFileSizeMb:
+    maxFileSizeMb: Math.min(
         settings.maxFileSizeMb || DEFAULT_PLATFORM_SETTINGS.maxFileSizeMb,
-    allowedFileExtensions: Array.isArray(settings.allowedFileExtensions)
-        ? settings.allowedFileExtensions
-        : DEFAULT_PLATFORM_SETTINGS.allowedFileExtensions,
+        MAX_FILE_SIZE_LIMIT_MB
+    ),
+    allowedFileExtensions: DEFAULT_PLATFORM_SETTINGS.allowedFileExtensions,
     documentRetentionDays:
         settings.documentRetentionDays === undefined
             ? DEFAULT_PLATFORM_SETTINGS.documentRetentionDays
@@ -1202,7 +1178,8 @@ const toSafePlatformSettings = (settings: any = {}) => ({
         DEFAULT_PLATFORM_SETTINGS.unsignedReminderWeekdaysOnly
     ),
     signatureModes:
-        settings.signatureModes || DEFAULT_PLATFORM_SETTINGS.signatureModes,
+        normalizeSignatureModes(settings.signatureModes) ||
+        DEFAULT_PLATFORM_SETTINGS.signatureModes,
     retentionPolicyEnabled: toBoolean(
         settings.retentionPolicyEnabled,
         DEFAULT_PLATFORM_SETTINGS.retentionPolicyEnabled
@@ -1222,12 +1199,23 @@ const getOrCreatePlatformSettings = async (strapi: any) => {
     });
 };
 
+/** Почему новый документ нельзя подписать этим способом; null — можно. */
+const getSignatureModeProblem = (settings: any, signatureType: any) => {
+    if (!["eds", "simple"].includes(signatureType)) {
+        return "Выберите тип подписи";
+    }
+    if (settings.signatureModes[signatureType]) return null;
+    return signatureType === "eds"
+        ? "Подпись ЭЦП отключена администратором"
+        : "Простая подпись отключена администратором";
+};
+
 const normalizePlatformSettingsPayload = (body: any) => {
     const maxFileSizeMb = normalizeIntegerSetting(
         body.maxFileSizeMb,
         DEFAULT_PLATFORM_SETTINGS.maxFileSizeMb,
         1,
-        500,
+        MAX_FILE_SIZE_LIMIT_MB,
         false
     );
     const documentRetentionDays = normalizeIntegerSetting(
@@ -1272,6 +1260,9 @@ const normalizePlatformSettingsPayload = (body: any) => {
     }
     if (!allowedFileExtensions) {
         return { error: "Укажите хотя бы один корректный формат файла" };
+    }
+    if (allowedFileExtensions.some((extension) => extension !== ".pdf")) {
+        return { error: "Поддерживается только формат .pdf" };
     }
     if (!signatureModes) {
         return { error: "Должен быть включен хотя бы один режим подписи" };
@@ -1467,6 +1458,12 @@ const validatePasswordAgainstPolicy = (password: string, settings: any) => {
     }
     return null;
 };
+
+const isUserPasswordExpired = async (strapi: any, user: any) =>
+    isPasswordExpired(
+        user,
+        (await getOrCreateSecuritySettings(strapi)).passwordPolicy.rotateDays
+    );
 
 const normalizeIpAddress = (value: any) =>
     cleanString(value).replace(/^::ffff:/, "").replace(/^::1$/, "127.0.0.1");
@@ -2104,7 +2101,7 @@ const getSignedAtTime = (entry: any) =>
     getDateTime(entry?.signedAt || entry?.date || entry?.timestamp);
 
 const getCompletionTime = (document: any) => {
-    const historyTimes = getSignatureHistory(document)
+    const historyTimes = getSignatureEntries(document)
         .map(getSignedAtTime)
         .filter((time: any) => Number.isFinite(time));
     const signerTimes = getDocumentSigners(document)
@@ -2230,7 +2227,7 @@ const buildAdminReportsData = (documents: any[], query: any) => {
             creatorRow.total++;
         }
 
-        for (const entry of getSignatureHistory(document)) {
+        for (const entry of getSignatureEntries(document)) {
             const userId = Number(entry?.userId);
             if (!Number.isFinite(userId)) continue;
             const key = String(userId);
@@ -2551,6 +2548,26 @@ const enqueueDocumentAssignmentEmails = async (
     }
 };
 
+/** Письмо о событии документа; сбой очереди не ломает основное действие. */
+const enqueueDocumentEventEmail = async (
+    strapi: any,
+    document: any,
+    event: string,
+    options: Record<string, any> = {}
+) => {
+    if (!document) return { queued: 0 };
+    try {
+        return await strapi
+            .service("api::email-notification.email-notification")
+            .enqueueDocumentEvent(document, event, options);
+    } catch (error) {
+        strapi.log.error(
+            `[email-outbox] enqueue failed document=${document.id} event=${event}: ${error}`
+        );
+        return { queued: 0, failed: true };
+    }
+};
+
 export default factories.createCoreController(
     "api::document.document",
     ({ strapi }) => ({
@@ -2833,9 +2850,11 @@ export default factories.createCoreController(
             if (!Array.isArray(data.signers) || data.signers.length === 0) {
                 return ctx.badRequest("Выберите хотя бы одного подписанта");
             }
-            if (!["eds", "simple"].includes(data.signatureType)) {
-                return ctx.badRequest("Выберите тип подписи");
-            }
+            const modeProblem = getSignatureModeProblem(
+                toSafePlatformSettings(await getOrCreatePlatformSettings(strapi)),
+                data.signatureType
+            );
+            if (modeProblem) return ctx.badRequest(modeProblem);
 
             const signerIds = Array.from(
                 new Set(
@@ -2901,11 +2920,37 @@ export default factories.createCoreController(
             );
             if (normalizedByType.error) return ctx.badRequest(normalizedByType.error);
 
+            const platformSettings = toSafePlatformSettings(
+                await getOrCreatePlatformSettings(strapi)
+            );
+            const modeProblem = getSignatureModeProblem(
+                platformSettings,
+                normalizedByType.data.signatureType
+            );
+            if (modeProblem) return ctx.badRequest(modeProblem);
+
             try {
                 const { data, signature } = buildDocumentForCreate(
                     normalizedByType.data,
                     fullUser
                 );
+                if (data.uid) {
+                    const existing = await strapi.db
+                        .query("api::document.document")
+                        .findOne({
+                            where: { uid: data.uid },
+                            populate: { creator: { select: ["id"] } },
+                        });
+                    if (existing) {
+                        // Повтор после обрыва связи: первый запрос дошёл.
+                        return ctx.conflict("Этот документ уже создан", {
+                            code:
+                                existing.creator?.id === fullUser.id
+                                    ? "DOCUMENT_ALREADY_CREATED"
+                                    : "DOCUMENT_UID_TAKEN",
+                        });
+                    }
+                }
                 const signersProblem = await getSignersProblem(
                     strapi,
                     data.assigned_users
@@ -2914,7 +2959,8 @@ export default factories.createCoreController(
                 const original = await requireOwnPdf(
                     strapi,
                     data.originalFile,
-                    null
+                    null,
+                    platformSettings.maxFileSizeMb
                 );
                 if (data.currentFile !== data.originalFile) {
                     await requireOwnPdf(strapi, data.currentFile, null);
@@ -2958,6 +3004,7 @@ export default factories.createCoreController(
                 batchKey: notificationBatchId || null,
                 batchOwnerUserId: fullUser.id,
             });
+            await enqueueDocumentEventEmail(strapi, createdDocument, "document_created");
             return response;
         },
 
@@ -3017,7 +3064,14 @@ export default factories.createCoreController(
                     const signedFileId =
                         data.originalFile || (document as any).currentFile?.id;
                     const newOriginal = data.originalFile
-                        ? await requireOwnPdf(strapi, data.originalFile, document.id)
+                        ? await requireOwnPdf(
+                              strapi,
+                              data.originalFile,
+                              document.id,
+                              toSafePlatformSettings(
+                                  await getOrCreatePlatformSettings(strapi)
+                              ).maxFileSizeMb
+                          )
                         : null;
                     await requireOwnPdf(strapi, data.currentFile, document.id);
                     if (signature?.cmsFileUrl) {
@@ -3062,25 +3116,42 @@ export default factories.createCoreController(
                 updated?.signatureHistory
             );
 
-            let event = "document_updated";
-            if (updatedSignedCount > previousSignedCount) {
-                event = "document_signed";
-            }
-            if (updated?.status === "completed" && previousStatus !== "completed") {
-                event = "document_completed";
-            }
-            if (updated?.status === "revision" && previousStatus !== "revision") {
-                event = "document_revision_requested";
-            }
+            const statusChangedTo = (status: string) =>
+                updated?.status === status && previousStatus !== status;
+            // Последняя подпись — это и подпись участника, и завершение.
+            const events = [
+                ...(updatedSignedCount > previousSignedCount
+                    ? ["document_signed"]
+                    : []),
+                ...(statusChangedTo("completed") ? ["document_completed"] : []),
+                ...(statusChangedTo("revision")
+                    ? ["document_revision_requested"]
+                    : []),
+                ...(statusChangedTo("cancelled") ? ["document_cancelled"] : []),
+            ];
 
-            await createAuditLog(strapi, ctx, event, {
-                document: updated || document,
-                metadata: {
-                    previousStatus,
-                    status: updated?.status || updateData.status,
-                    changedFields: Object.keys(updateData),
-                },
-            });
+            for (const event of events.length > 0 ? events : ["document_updated"]) {
+                await createAuditLog(strapi, ctx, event, {
+                    document: updated || document,
+                    metadata: {
+                        previousStatus,
+                        status: updated?.status || updateData.status,
+                        changedFields: Object.keys(updateData),
+                    },
+                });
+            }
+            for (const event of events) {
+                if (event === "document_revision_requested") continue;
+                await enqueueDocumentEventEmail(strapi, updated, event, {
+                    occurrence: String(updatedSignedCount),
+                    variables: {
+                        signerName: getUserDisplayName(fullUser),
+                        ...(event === "document_cancelled"
+                            ? { reason: "отозван автором" }
+                            : {}),
+                    },
+                });
+            }
             await enqueueDocumentAssignmentEmails(strapi, updated, document, {
                 cause:
                     previousStatus === "revision" &&
@@ -3208,6 +3279,28 @@ export default factories.createCoreController(
                           }
                         : null,
                     isAdmin: isAppAdminRole(fullUser.role),
+                    passwordExpired: await isUserPasswordExpired(strapi, fullUser),
+                },
+            });
+        },
+
+        /**
+         * GET /api/documents/signing-settings
+         *
+         * Настройки платформы, которые нужны при создании и подписании. Полный
+         * список настроек остаётся доступен только администратору.
+         */
+        async getSigningSettings(ctx) {
+            if (!ctx.state.user) return ctx.unauthorized("Необходима авторизация");
+            const settings = toSafePlatformSettings(
+                await getOrCreatePlatformSettings(strapi)
+            );
+            return ctx.send({
+                data: {
+                    maxFileSizeMb: settings.maxFileSizeMb,
+                    signatureModes: settings.signatureModes,
+                    qrTemplate: settings.qrTemplate,
+                    stampTemplate: settings.stampTemplate,
                 },
             });
         },
@@ -3413,6 +3506,7 @@ export default factories.createCoreController(
                     id: fullUser.id,
                     sessionVersion: fullUser.sessionVersion || 1,
                     lastSeenAt: now,
+                    passwordExpired: await isUserPasswordExpired(strapi, fullUser),
                 },
             });
         },
@@ -4210,6 +4304,9 @@ export default factories.createCoreController(
                 actor: admin,
                 metadata: { reason },
             });
+            await enqueueDocumentEventEmail(strapi, updated, "document_cancelled", {
+                variables: { reason },
+            });
             const sanitized = await this.sanitizeOutput(updated, ctx);
             return ctx.send({ data: sanitized });
         },
@@ -4436,10 +4533,15 @@ export default factories.createCoreController(
             const signerId = normalizeOptionalId(ctx.request.body?.signerId);
             const reason = cleanString(ctx.request.body?.reason);
 
-            const document = await getDocumentByNumericOrDocumentId(strapi, id);
+            const document = await getDocumentByNumericOrDocumentId(
+                strapi,
+                id,
+                { creator: true }
+            );
             if (!document) return ctx.notFound("Документ не найден");
-            if (!ACTIVE_DOCUMENT_STATUSES.has(document.status)) {
-                return ctx.badRequest("В этом статусе нельзя отправить напоминание");
+            const activeSignerIds = getActiveSignerIds(document);
+            if (activeSignerIds.length === 0) {
+                return ctx.badRequest("Документ сейчас не ожидает ничьей подписи");
             }
 
             const signers = Array.isArray(document.signers)
@@ -4455,6 +4557,35 @@ export default factories.createCoreController(
                 return ctx.badRequest("Пользователь уже подписал документ");
             }
 
+            if (signer && !activeSignerIds.includes(Number(signer.userId))) {
+                return ctx.badRequest("Очередь этого подписанта ещё не наступила");
+            }
+
+            const reminder = await enqueueDocumentEventEmail(
+                strapi,
+                document,
+                "manual_reminder",
+                {
+                    signerId: signer ? Number(signer.userId) : null,
+                    // Двойное нажатие не отправит два одинаковых письма.
+                    occurrence: String(Math.floor(Date.now() / 60000)),
+                    immediate: true,
+                    variables: reason ? { reason } : {},
+                }
+            );
+            if (reminder.disabled) {
+                return ctx.badRequest(
+                    "Email-уведомления выключены в настройках платформы"
+                );
+            }
+            if (reminder.failed || reminder.queued === 0) {
+                return ctx.badRequest(
+                    reminder.failed
+                        ? "Не удалось поставить письмо в очередь"
+                        : "Письмо не отправлено: у подписантов нет email либо напоминание только что ушло"
+                );
+            }
+
             await strapi.db.query("api::document.document").update({
                 where: { id: document.id },
                 data: {
@@ -4466,6 +4597,7 @@ export default factories.createCoreController(
                             reason,
                             signerId: signer?.userId || null,
                             signerName: signer?.userName || null,
+                            emailsQueued: reminder.queued,
                         }
                     ),
                 },
@@ -4488,10 +4620,14 @@ export default factories.createCoreController(
                     reason,
                     signerId: signer?.userId || null,
                     signerName: signer?.userName || null,
+                    emailsQueued: reminder.queued,
                 },
             });
             const sanitized = await this.sanitizeOutput(updated, ctx);
-            return ctx.send({ data: sanitized });
+            return ctx.send({
+                data: sanitized,
+                meta: { emailsQueued: reminder.queued },
+            });
         },
 
         /**
@@ -5799,6 +5935,13 @@ export default factories.createCoreController(
                     message: message.slice(0, 500),
                     code: code || null,
                     source,
+                },
+            });
+            await enqueueDocumentEventEmail(strapi, document, "signature_error", {
+                occurrence: new Date().toISOString(),
+                variables: {
+                    signerName: getUserDisplayName(fullUser || user),
+                    errorMessage: message.slice(0, 500),
                 },
             });
 

@@ -28,6 +28,7 @@ export default function DocumentSignatureApp({
     documentId = null,
     signatureType = null,
     signatureIndex = 0,
+    stampSource = null,
 }) {
     const toast = useToast();
     const [file, setFile] = useState(null);
@@ -717,6 +718,7 @@ export default function DocumentSignatureApp({
                             isCreatingDocument={isCreatingDocument}
                             isSigningDocument={isSigningDocument}
                             signatureIndex={signatureIndex}
+                            stampSource={stampSource}
                         />
                     </div>
                 </div>

@@ -175,7 +175,8 @@ export const requestAdminDocumentReminder = async (documentId, payload) => {
         payload,
         { headers: authHeaders() }
     );
-    return response.data.data;
+    // null — сервер прежней версии: он только записывал напоминание в историю.
+    return response.data.meta?.emailsQueued ?? null;
 };
 
 export const getAdminAuditLogs = async (params = {}) => {

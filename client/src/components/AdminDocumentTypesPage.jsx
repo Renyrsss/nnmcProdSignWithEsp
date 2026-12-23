@@ -577,6 +577,11 @@ export default function AdminDocumentTypesPage() {
                                         className='w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 focus:border-transparent'
                                     />
                                 </div>
+                                <p className='text-xs text-gray-500 md:col-span-2'>
+                                    Действуют для ЭЦП. Если поле пустое, берётся
+                                    шаблон из настроек платформы. Переменные:{" "}
+                                    {"{{title}}, {{uid}}, {{signerName}}, {{signedAt}}, {{iin}}"}
+                                </p>
                             </div>
                         </div>
 

@@ -480,7 +480,7 @@ export default function DocumentList({ type = "my" }) {
                     {filteredDocuments.length}
                 </div>
 
-                <div className='flex items-center gap-1'>
+                <div className='flex flex-wrap items-center gap-1'>
                     <button
                         onClick={() => goToPage(currentPage - 1)}
                         disabled={currentPage === 1}
@@ -630,12 +630,12 @@ export default function DocumentList({ type = "my" }) {
                             : "Мои документы"}
                     </h2>
 
-                    <div className='flex items-center gap-2'>
+                    <div className='flex flex-wrap items-center gap-2'>
                         {/* Кнопка массового подписания (только для pending) */}
                         {type === "pending" && signableDocsCount > 0 && (
                             <>
                                 {isSelectionMode ? (
-                                    <div className='flex items-center gap-2'>
+                                    <div className='flex flex-wrap items-center gap-2'>
                                         <button
                                             onClick={handleSelectAll}
                                             className='flex items-center gap-2 px-3 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-lg text-sm font-medium transition-colors'>
@@ -779,7 +779,7 @@ export default function DocumentList({ type = "my" }) {
                             </div>
 
                             {subdivisions.length > 0 && (
-                                <div ref={subdivisionDropdownRef} className='relative min-w-[320px]'>
+                                <div ref={subdivisionDropdownRef} className='relative w-full sm:w-auto sm:min-w-[320px]'>
                                     <label className='block text-sm font-medium text-gray-700 mb-1'>
                                         Подразделение
                                     </label>
@@ -1013,7 +1013,7 @@ export default function DocumentList({ type = "my" }) {
                                             }
                                         }}>
                                         <div className='flex items-start justify-between'>
-                                            <div className='flex items-start gap-4 flex-1'>
+                                            <div className='flex min-w-0 flex-1 items-start gap-3 sm:gap-4'>
                                                 {/* Чекбокс в режиме выбора */}
                                                 {isSelectionMode && (
                                                     <div className='flex-shrink-0 pt-1'>
@@ -1036,11 +1036,11 @@ export default function DocumentList({ type = "my" }) {
                                                     </div>
                                                 )}
 
-                                                <FileText className='w-10 h-10 text-indigo-600 flex-shrink-0' />
+                                                <FileText className='h-7 w-7 flex-shrink-0 text-indigo-600 sm:h-10 sm:w-10' />
 
-                                                <div className='flex-1'>
+                                                <div className='min-w-0 flex-1 break-words'>
                                                     <h3 className='text-lg font-semibold text-gray-800 mb-1 flex items-center gap-2 flex-wrap'>
-                                                        <span>{doc.title}</span>
+                                                        <span className='min-w-0'>{doc.title}</span>
                                                         {doc.uid && (
                                                             <span
                                                                 className='text-xs font-mono font-normal text-gray-400 bg-gray-100 px-2 py-0.5 rounded'
@@ -1050,7 +1050,7 @@ export default function DocumentList({ type = "my" }) {
                                                         )}
                                                     </h3>
 
-                                                    <div className='flex items-center gap-4 text-sm text-gray-600 mb-2'>
+                                                    <div className='mb-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-gray-600'>
                                                         <span>
                                                             Создан:{" "}
                                                             {new Date(
@@ -1136,7 +1136,7 @@ export default function DocumentList({ type = "my" }) {
 
                                             {/* Кнопки действий (скрываем в режиме выбора) */}
                                             {!isSelectionMode && (
-                                                <div className='flex items-center gap-2 ml-4'>
+                                                <div className='ml-2 flex flex-shrink-0 flex-col items-center gap-2 sm:ml-4 sm:flex-row'>
                                                     <button
                                                         onClick={() =>
                                                             navigate(

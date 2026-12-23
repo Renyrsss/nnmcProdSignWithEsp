@@ -301,6 +301,12 @@ export default {
         },
         {
             method: "GET",
+            path: "/documents/signing-settings",
+            handler: "api::document.document.getSigningSettings",
+            config: { policies: [], middlewares: [] },
+        },
+        {
+            method: "GET",
             path: "/documents/pending-count",
             handler: "api::document.document.countMyPending",
             config: { policies: [], middlewares: [] },

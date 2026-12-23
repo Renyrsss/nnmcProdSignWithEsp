@@ -78,6 +78,12 @@ const buildSignature = (
     };
 };
 
+/** Номер документа. Его задаёт клиент, чтобы он попал в штамп автора. */
+export const toDocumentUid = (value: any): string | null => {
+    const uid = String(value ?? "").trim().toUpperCase();
+    return /^[0-9A-F]{10}$/.test(uid) ? uid : null;
+};
+
 const statusBySigners = (signers: any[]) =>
     signers.length > 0 && signers.every((signer) => signer.status === "signed")
         ? "completed"
@@ -282,8 +288,11 @@ export const buildDocumentForCreate = (
         throw new WorkflowError(400, "Выберите хотя бы одного подписанта");
     }
 
+    const uid = toDocumentUid(request?.uid);
+
     return {
         data: {
+            ...(uid ? { uid } : {}),
             title: request.title,
             documentType: request.documentType,
             subdivision: request.subdivision,

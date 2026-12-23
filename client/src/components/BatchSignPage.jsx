@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import {
     getActionablePendingDocuments,
     getDocumentFileUrl,
+    getSigningSettings,
     reportDocumentSignatureError,
     updateDocument,
     uploadFile,
@@ -23,6 +24,7 @@ import { forEachWithLimit } from "../lib/async";
 import { signInPortions } from "../lib/batchSigning";
 import { splitIntoPortions } from "../lib/ncalayer";
 import { createStampedPdf, loadStampFonts } from "../lib/signatureStamp";
+import { resolveStampTemplates } from "../lib/stampTemplate";
 
 const DOWNLOAD_CONCURRENCY = 4;
 const SAVE_CONCURRENCY = 3;
@@ -174,7 +176,7 @@ export default function BatchSignPage() {
         return () => window.removeEventListener("beforeunload", warn);
     }, [isBusy]);
 
-    const saveItem = async (item, fonts) => {
+    const saveItem = async (item, fonts, settings) => {
         const { doc, signature } = item;
         const user = getCurrentUser();
         const role = signature.certData.name || "Подписант";
@@ -184,11 +186,15 @@ export default function BatchSignPage() {
         if (!item.uploadedPdf) {
             const stamped = await createStampedPdf({
                 originalBytes: item.bytes,
-                signature: signature.hash,
                 certData: signature.certData,
                 signatureIndex: doc.signatureHistory?.length || 0,
                 userDisplayName: user.fullName || user.username || "",
                 fonts,
+                stamp: {
+                    title: doc.title,
+                    uid: doc.uid,
+                    ...resolveStampTemplates(settings, doc.documentType),
+                },
             });
             item.uploadedPdf = await uploadFile(
                 new Blob([stamped], { type: "application/pdf" })
@@ -248,12 +254,15 @@ export default function BatchSignPage() {
 
         setPhase("saving");
         setStatusMessage("Пароль больше не нужен. Сохраняем документы...");
-        const fonts = await loadStampFonts();
+        const [fonts, settings] = await Promise.all([
+            loadStampFonts(),
+            getSigningSettings(),
+        ]);
 
         await forEachWithLimit(toSave, SAVE_CONCURRENCY, async (item) => {
             setItem(item, { state: "saving", error: null });
             try {
-                await saveItem(item, fonts);
+                await saveItem(item, fonts, settings);
                 // Освобождаем память: файл и подпись уже на сервере.
                 setItem(item, { state: "done", bytes: null, signature: null });
             } catch (error) {

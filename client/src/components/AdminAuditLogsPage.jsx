@@ -34,6 +34,28 @@ const EVENT_LABELS = {
     notification_template_deleted: "Шаблон уведомления удален",
     report_exported: "Отчет выгружен",
     document_deleted: "Документ удален",
+    document_archived: "Документ в архиве",
+    document_restored: "Документ восстановлен",
+    document_archive_exported: "Архив выгружен",
+    user_login: "Вход в систему",
+    user_login_failed: "Неудачный вход",
+    user_logout: "Выход из системы",
+    user_forced_logout: "Сессия завершена",
+    user_created: "Пользователь создан",
+    user_updated: "Пользователь изменен",
+    user_status_updated: "Статус пользователя изменен",
+    user_password_changed: "Пароль изменен",
+    user_password_reset_requested: "Запрошен сброс пароля",
+    user_password_reset_completed: "Пароль сброшен",
+    security_settings_updated: "Настройки безопасности изменены",
+    security_suspicious_action: "Событие риска",
+    role_permissions_updated: "Права ролей изменены",
+    department_created: "Отдел создан",
+    department_updated: "Отдел изменен",
+    department_deleted: "Отдел удален",
+    document_type_created: "Тип документа создан",
+    document_type_updated: "Тип документа изменен",
+    document_type_deleted: "Тип документа удален",
 };
 
 const EVENT_STYLES = {
@@ -55,16 +77,28 @@ const EVENT_STYLES = {
     notification_template_deleted: "bg-red-100 text-red-800",
     report_exported: "bg-emerald-100 text-emerald-800",
     document_deleted: "bg-red-100 text-red-800",
+    user_login: "bg-green-100 text-green-800",
+    user_login_failed: "bg-orange-100 text-orange-800",
+    security_suspicious_action: "bg-red-100 text-red-800",
 };
 
 const formatDate = (date) =>
     date ? new Date(date).toLocaleString("ru-RU") : "-";
 
+const RISK_REASONS = {
+    login_failures: "много неудачных входов подряд",
+    admin_ip_restricted: "вход администратора с запрещённого адреса",
+};
+
 const formatMetadata = (metadata) => {
     if (!metadata || Object.keys(metadata).length === 0) return "-";
 
     const visible = [];
-    if (metadata.reason) visible.push(`Причина: ${metadata.reason}`);
+    if (metadata.reason) {
+        visible.push(`Причина: ${RISK_REASONS[metadata.reason] || metadata.reason}`);
+    }
+    if (metadata.failures) visible.push(`Попыток: ${metadata.failures}`);
+    if (metadata.emailsQueued) visible.push(`Писем: ${metadata.emailsQueued}`);
     if (metadata.previousStatus || metadata.status) {
         visible.push(
             `Статус: ${metadata.previousStatus || "-"} -> ${metadata.status || "-"}`
